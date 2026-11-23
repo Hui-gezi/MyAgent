@@ -15,6 +15,10 @@ public sealed class ToolContext(Session session, string cwd)
 
     /// <summary>The exact tool call being executed (approval prompts attach to it). Set by the batch runner.</summary>
     public string? CallId { get; internal set; }
+
+    /// <summary>Optional pre-execution gate (e.g. an active skill's allowed-tools whitelist).
+    /// Returns a rejection ToolResult to block the call, or null to allow it.</summary>
+    public Func<string, ToolResult?>? Gate { get; init; }
 }
 
 public interface ITool
@@ -25,6 +29,12 @@ public interface ITool
     bool Exclusive => false;
     string? PromptSection => null;
     int PromptOrder => 0;
+
+    /// <summary>Whether the tool is advertised to the model (schema + prompt section).
+    /// Hidden tools stay registered and executable, but cost no context tokens until
+    /// they become relevant (e.g. the skill tool while no skills are installed).</summary>
+    bool IsVisible => true;
+
     Task<ToolResult> ExecuteAsync(JsonElement args, ToolContext context, CancellationToken cancellationToken);
 }
 
@@ -96,10 +106,12 @@ public static class ToolBatch
         var tool = registry.Get(call.Name);
         if (tool is null)
             return ToolResult.Error($"Unknown tool '{call.Name}'.", "unknown_tool");
+        if (context.Gate?.Invoke(call.Name) is { } rejection)
+            return rejection;
         try
         {
             // Per-call context: parallel calls must not share a mutable CallId.
-            var callContext = new ToolContext(context.Session, context.Cwd) { CallId = call.Id };
+            var callContext = new ToolContext(context.Session, context.Cwd) { CallId = call.Id, Gate = context.Gate };
             return await tool.ExecuteAsync(call.Input, callContext, cancellationToken);
         }
         catch (OperationCanceledException)

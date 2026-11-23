@@ -149,7 +149,10 @@ public sealed class OpenAiCompatProvider(OpenAiCompatOptions options, HttpClient
             writer.WriteStartObject();
             writer.WriteBoolean("include_usage", true);
             writer.WriteEndObject();
-            writer.WriteNumber("max_tokens", Math.Min(request.MaxTokens, 8192));
+            // 输出上限来自模型设置（settings.maxOutputTokens → AgentOptions.MaxTokens）。
+            // 不再一刀切压到 8192：thinking 计入同一配额，硬上限会让长思考在正文
+            // 开始前就被 finish_reason=length 截断，表现为"跑着跑着静默停止"。
+            writer.WriteNumber("max_tokens", request.MaxTokens);
             writer.WriteBoolean("enable_thinking", options.Thinking);
             if (options.Thinking) writer.WriteString("reasoning_effort", options.Effort);
 

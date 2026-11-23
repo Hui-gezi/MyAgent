@@ -49,6 +49,14 @@ public sealed class Agent(
     /// </summary>
     public Func<Session, string, CancellationToken, Task<AfterTurnAction?>>? AfterTurnAsync { get; set; }
 
+    /// <summary>Optional per-call tool gate (skill allowed-tools whitelist). Returns a rejection
+    /// ToolResult to block the call, or null to allow. Applied to every tool call in the turn.</summary>
+    public Func<string, ToolResult?>? ToolGate { get; set; }
+
+    /// <summary>Invoked when a turn settles (any stop reason, including cancelled/error).
+    /// The host clears transient per-turn state here (e.g. skill activation).</summary>
+    public Action<string>? TurnSettled { get; set; }
+
     public event Action<SessionEvent>? EventAppended
     {
         add => session.EventAppended += value;
@@ -131,7 +139,8 @@ public sealed class Agent(
                 session.Append(SessionEventTypes.RequestContext, new { text = BuildRuntimeContext() });
 
                 var (derivedSystem, messages) = session.DeriveMessages();
-                var toolSpecs = tools.Tools.Select(t => new ToolSpec(t.Name, t.Description, t.InputSchema)).ToList();
+                var toolSpecs = tools.Tools.Where(t => t.IsVisible)
+                    .Select(t => new ToolSpec(t.Name, t.Description, t.InputSchema)).ToList();
                 // Heuristic context breakdown for the occupancy meter (chars/4, mirrors
                 // token-meter estimate): system prompt, tool schemas, conversation messages.
                 var systemTokens = (derivedSystem ?? system).Length / 4;
@@ -217,7 +226,7 @@ public sealed class Agent(
                         args = call.Input,
                     });
 
-                var context = new ToolContext(session, session.Cwd);
+                var context = new ToolContext(session, session.Cwd) { Gate = ToolGate };
                 await ToolBatch.ExecuteAsync(calls, tools, context, options.MaxParallelToolCalls,
                     (call, result) => session.Append(SessionEventTypes.ToolResult,
                         new ToolResultData(call.Id, result.Content, result.IsError, result.ErrorCode)),
@@ -243,6 +252,8 @@ public sealed class Agent(
             _turnCts = null;
             SetRunning(false);
             Inbox.ExitTurn();
+            // Transient per-turn state (skill allowed-tools whitelist) never leaks into the next turn.
+            TurnSettled?.Invoke(stopReason);
         }
 
         // Features may admit a follow-up turn after this one settles (e.g. goal auto-continuation).
@@ -327,6 +338,8 @@ public sealed class Agent(
         sb.Append($"cwd: {session.Cwd}\n");
         sb.Append($"platform: {Environment.OSVersion.Platform}\n");
         sb.Append($"local time: {DateTimeOffset.Now:yyyy-MM-ddTHH:mm:sszzz}\n");
+        // 工作区自定义提示词的加载状态（只记事实；正文注入在系统提示词层，见 SystemPromptAssembler）。
+        sb.Append($"workspace instructions: {WorkspaceInstructionsStatus()}\n");
         if (RuntimeContextSections is not null)
         {
             foreach (var section in RuntimeContextSections(session))
@@ -335,6 +348,22 @@ public sealed class Agent(
         }
         sb.Append("</runtime-context>");
         return sb.ToString();
+    }
+
+    private string WorkspaceInstructionsStatus()
+    {
+        foreach (var name in new[] { "AGENTS.md", "CLAUDE.md" })
+        {
+            try
+            {
+                var path = Path.Combine(session.Cwd, name);
+                if (!File.Exists(path)) continue;
+                var length = new FileInfo(path).Length;
+                return length == 0 ? $"{name} present but empty (skipped)" : $"{name} loaded ({length} bytes)";
+            }
+            catch (IOException) { }
+        }
+        return "none";
     }
 
     private void SetRunning(bool running)

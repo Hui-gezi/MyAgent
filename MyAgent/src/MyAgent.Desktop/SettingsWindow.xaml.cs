@@ -25,6 +25,7 @@ public partial class SettingsWindow : Window
         BaseUrlBox.Text = settings.BaseUrl;
         ThinkingBox.IsChecked = settings.Thinking;
         ContextWindowBox.Text = settings.ContextWindow.ToString();
+        MaxOutputTokensBox.Text = settings.MaxOutputTokens.ToString();
         foreach (ComboBoxItem item in EffortBox.Items)
         {
             if ((string)item.Content == settings.Effort)
@@ -203,6 +204,14 @@ public partial class SettingsWindow : Window
         RefreshArchive();
     }
 
+    private void NavSkills_Click(object sender, RoutedEventArgs e)
+    {
+        ShowPanel(SkillsPanel);
+        SelectNav(NavSkills);
+        RefreshSkillHome();
+        RefreshSkillList();
+    }
+
     private void ShowPanel(FrameworkElement visible)
     {
         ModelPanel.Visibility = ReferenceEquals(visible, ModelPanel) ? Visibility.Visible : Visibility.Collapsed;
@@ -210,6 +219,7 @@ public partial class SettingsWindow : Window
         PermissionPanel.Visibility = ReferenceEquals(visible, PermissionPanel) ? Visibility.Visible : Visibility.Collapsed;
         DataPanel.Visibility = ReferenceEquals(visible, DataPanel) ? Visibility.Visible : Visibility.Collapsed;
         ArchivePanel.Visibility = ReferenceEquals(visible, ArchivePanel) ? Visibility.Visible : Visibility.Collapsed;
+        SkillsPanel.Visibility = ReferenceEquals(visible, SkillsPanel) ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>切换左侧导航选中态：选中项 Tag="selected"，模板触发器据此更新背景与前景色。</summary>
@@ -220,6 +230,204 @@ public partial class SettingsWindow : Window
         NavPermission.Tag = ReferenceEquals(selected, NavPermission) ? "selected" : null;
         NavData.Tag = ReferenceEquals(selected, NavData) ? "selected" : null;
         NavArchive.Tag = ReferenceEquals(selected, NavArchive) ? "selected" : null;
+        NavSkills.Tag = ReferenceEquals(selected, NavSkills) ? "selected" : null;
+    }
+
+    /* ===== 技能页：安装目录（独立于数据目录）+ 技能列表 ===== */
+
+    private sealed record SkillRowVm(
+        string Name, string Description, string TriggerLabel,
+        bool IsEnabled, bool HasIssues, string IssuesText, bool CanToggle);
+
+    /// <summary>当前生效的技能目录：MYAGENT_SKILLS > settings.skillHome > 锚点/skills（与启动解析一致）。</summary>
+    private string EffectiveSkillHome
+    {
+        get
+        {
+            var env = Environment.GetEnvironmentVariable("MYAGENT_SKILLS");
+            if (!string.IsNullOrEmpty(env)) return env;
+            var configured = _vm.Settings.SkillHome;
+            return string.IsNullOrEmpty(configured)
+                ? System.IO.Path.Combine(MyAgent.Sessions.SessionStore.DefaultHome, "skills")
+                : configured;
+        }
+    }
+
+    private void RefreshSkillHome()
+    {
+        var env = Environment.GetEnvironmentVariable("MYAGENT_SKILLS");
+        var configured = _vm.Settings.SkillHome;
+        SkillHomeText.Text = EffectiveSkillHome;
+        SkillHomeSourceText.Text = !string.IsNullOrEmpty(env)
+            ? (string.IsNullOrEmpty(configured)
+                ? "来自环境变量 MYAGENT_SKILLS（本次运行强制指定）。"
+                : $"来自环境变量 MYAGENT_SKILLS，覆盖了你在设置中配置的目录：{configured}")
+            : (string.IsNullOrEmpty(configured)
+                ? "默认位置（配置目录下的 skills，与数据目录独立）。"
+                : "来自你在设置中配置的目录。");
+        SkillHomeSourceText.SetResourceReference(ForegroundProperty,
+            !string.IsNullOrEmpty(env) ? "Warning" : "TextTertiary");
+        ResetSkillHomeBtn.Visibility = string.IsNullOrEmpty(configured) ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void OpenSkillHome_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var path = EffectiveSkillHome;
+            System.IO.Directory.CreateDirectory(path);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = path,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            SetSkillStatus($"无法打开目录：{ex.Message}", true);
+        }
+    }
+
+    private void ChangeSkillHome_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = "选择技能安装目录（每个技能一个文件夹 + SKILL.md）",
+            InitialDirectory = EffectiveSkillHome,
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        ApplySkillHome(dialog.FolderName);
+    }
+
+    private void ResetSkillHome_Click(object sender, RoutedEventArgs e) => ApplySkillHome("");
+
+    private void ApplySkillHome(string target)
+    {
+        var anchor = System.IO.Path.Combine(MyAgent.Sessions.SessionStore.DefaultHome, "skills");
+        var normalized = target.Length == 0 ? "" : target.TrimEnd('\\', '/');
+        var current = _vm.Settings.SkillHome;
+        if (string.Equals(normalized, current, StringComparison.OrdinalIgnoreCase))
+        {
+            SetSkillStatus("目录未变化。", false);
+            return;
+        }
+        if (string.Equals(normalized, anchor.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            normalized = "";
+
+        // 与数据目录同款：当场校验可写（建目录 + 试写临时文件），失败立即报错不落盘。
+        if (normalized.Length > 0 && !MyAgent.App.SettingsService.TryProbeWritable(normalized, out var probeError))
+        {
+            SetSkillStatus($"目标目录不可写：{probeError}", true);
+            return;
+        }
+
+        var migrateFrom = EffectiveSkillHome;
+        var display = normalized.Length == 0 ? anchor : normalized;
+        var message = normalized.Length == 0
+            ? $"恢复默认技能目录？\n\n{anchor}\n\n下次启动时会把当前目录（{migrateFrom}）中的技能合并迁移到默认目录；旧目录文件保留，不会被删除。"
+            : $"将技能安装目录改为：\n\n{display}\n\n下次启动时会把当前目录（{migrateFrom}）中的技能合并迁移到新目录；旧目录文件保留，不会被删除。";
+        if (!ConfirmWindow.Ask(this, "更改技能目录", message, "更改"))
+            return;
+
+        _vm.UpdateSettings(new { skillHome = normalized, skillHomeMigrateFrom = migrateFrom });
+        RefreshSkillHome();
+        var env = Environment.GetEnvironmentVariable("MYAGENT_SKILLS");
+        var saved = string.IsNullOrEmpty(env)
+            ? "已保存。重启应用后生效：启动时会先把现有技能自动迁移到新目录。"
+            : "已保存。但当前存在 MYAGENT_SKILLS 环境变量，本次运行仍使用它指向的目录；清除该变量并重启后，你的设置与技能迁移才会生效。";
+        SetSkillStatus(saved, false);
+        // 保存成功后再弹一次提示框（用户要求：修改后明确提示重启生效）。
+        ConfirmWindow.Ask(this, "技能目录已保存", saved, "知道了", confirmOnly: true);
+    }
+
+    private void SetSkillStatus(string text, bool isError)
+    {
+        SkillHomeStatus.Text = text;
+        SkillHomeStatus.SetResourceReference(ForegroundProperty, isError ? "Danger" : "Success");
+    }
+
+    private void RefreshSkillList()
+    {
+        var disabled = _vm.Settings.DisabledSkills;
+        var rows = _vm.ListSkills()
+            .Select(s => new SkillRowVm(
+                s.Name,
+                s.Description.Length > 0 ? s.Description : "（无描述）",
+                s.Suppressed ? "未生效（同名冲突）" : s.DisableModelInvocation ? "仅 / 手动触发" : "自动 + / 手动",
+                !disabled.Contains(s.Name, StringComparer.OrdinalIgnoreCase),
+                s.Issues.Count > 0,
+                string.Join("；", s.Issues),
+                !s.Suppressed))
+            .ToList();
+        SkillList.ItemsSource = rows;
+        SkillEmptyText.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void SkillToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: SkillRowVm row }) return;
+        if (!row.CanToggle) return; // 冲突落选行不生效，开关无意义
+        var disabled = _vm.Settings.DisabledSkills.ToList();
+        var isChecked = (sender as System.Windows.Controls.CheckBox)?.IsChecked == true;
+        if (isChecked) disabled.RemoveAll(d => string.Equals(d, row.Name, StringComparison.OrdinalIgnoreCase));
+        else if (!disabled.Contains(row.Name, StringComparer.OrdinalIgnoreCase)) disabled.Add(row.Name);
+        // 开关即时生效：DynamicSections 每请求重渲染技能目录，下一轮对话就是新状态。
+        _vm.UpdateSettings(new { disabledSkills = disabled });
+        RefreshSkillList();
+    }
+
+    private void RefreshSkills_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.ReloadSkills();
+        RefreshSkillList();
+        SetSkillStatus("已重新扫描技能目录。", false);
+    }
+
+    private void NewSkill_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new RenameWindow("", "新建技能（名称：小写字母/数字/连字符）") { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        var name = dialog.NewTitle.Trim().ToLowerInvariant();
+        if (!MyAgent.Skills.SkillCatalog.IsValidName(name))
+        {
+            SetSkillStatus("名称不符合规范：只能用小写字母、数字、连字符（≤64 字符），例如 code-review。", true);
+            return;
+        }
+        try
+        {
+            var dir = System.IO.Path.Combine(EffectiveSkillHome, name);
+            if (System.IO.Directory.Exists(dir))
+            {
+                SetSkillStatus($"技能「{name}」已存在。", true);
+                return;
+            }
+            System.IO.Directory.CreateDirectory(dir);
+            var file = System.IO.Path.Combine(dir, MyAgent.Skills.SkillCatalog.SkillFileName);
+            System.IO.File.WriteAllText(file, $"""
+                ---
+                name: {name}
+                description: 写明这个技能做什么、什么时候用（模型据此自动触发；≤1024 字符）。
+                # disable-model-invocation: true   # 取消注释 = 仅 / 手动触发，模型不会自动用
+                # allowed-tools: read, bash        # 取消注释 = 技能执行期间只允许这些工具（自动补 read/skill）
+                # argument-hint: [参数提示]         # / 补全选中后显示的参数提示
+                ---
+                # {name}
+
+                在这里写技能的完整指令（建议 ≤500 行；长内容拆成同目录附属文件，让模型按需 read）。
+                """);
+            _vm.ReloadSkills();
+            RefreshSkillList();
+            SetSkillStatus($"已创建技能「{name}」，正在打开 SKILL.md 编辑。", false);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = file,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            SetSkillStatus($"创建失败：{ex.Message}", true);
+        }
     }
 
     /* ===== 归档会话页：列表 + 恢复 / 删除 ===== */
@@ -403,6 +611,9 @@ public partial class SettingsWindow : Window
             contextWindow = int.TryParse(ContextWindowBox.Text.Trim(), out var window) && window >= 8192
                 ? window
                 : _vm.Settings.ContextWindow,
+            maxOutputTokens = int.TryParse(MaxOutputTokensBox.Text.Trim(), out var outputTokens) && outputTokens >= 256
+                ? outputTokens
+                : _vm.Settings.MaxOutputTokens,
             effort = (EffortBox.SelectedItem as ComboBoxItem)?.Content as string ?? "high",
             theme = (ThemeBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "system",
             performanceUsage = (PerformanceUsageBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "detailed",

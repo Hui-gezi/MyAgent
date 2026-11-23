@@ -16,7 +16,7 @@
             <DockPanel Margin="24,18,24,12">
                 <Button DockPanel.Dock="Right" Content="✕" FontSize="14"
                         Style="{StaticResource IconButton}" Click="Cancel_Click" />
-                <TextBlock Text="重命名会话" FontSize="16" FontWeight="SemiBold" />
+                <TextBlock x:Name="HeadingText" Text="重命名会话" FontSize="16" FontWeight="SemiBold" />
             </DockPanel>
             <TextBox x:Name="TitleBox" Margin="24,0,24,8" FontSize="13" Padding="10,8" KeyDown="TitleBox_KeyDown" />
             <DockPanel Margin="24,12,24,18" LastChildFill="False">

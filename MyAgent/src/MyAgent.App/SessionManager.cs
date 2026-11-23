@@ -17,6 +17,7 @@ using MyAgent.Workflow;
 using MyAgent.Approval;
 using MyAgent.Permissions;
 using MyAgent.Sandbox;
+using MyAgent.Skills;
 
 namespace MyAgent.App;
 
@@ -99,6 +100,23 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
     public SessionStore Store { get; }
     public SettingsService Settings { get; }
 
+    // Skills: global instruction packages (Claude Agent Skills compatible).
+    public SkillCatalog Skills { get; }
+    public SkillActivationService SkillActivations { get; } = new();
+    public string SkillHome { get; }
+
+    /// <summary>技能目录解析：MYAGENT_SKILLS（测试隔离，无条件生效）
+    /// > settings.skillHome > 默认锚点 ~/.myagent/skills（与数据目录完全分离）。</summary>
+    public static string ResolveSkillHome(SettingsService settings)
+    {
+        var env = Environment.GetEnvironmentVariable("MYAGENT_SKILLS");
+        if (!string.IsNullOrEmpty(env)) return env;
+        var configured = settings.Current.SkillHome;
+        return string.IsNullOrEmpty(configured)
+            ? Path.Combine(SessionStore.DefaultHome, "skills")
+            : configured;
+    }
+
     public event Action<string, SessionEvent>? SessionEventBroadcast;
     public event Action<string, StreamChunk>? SessionStreamBroadcast;
     public event Action<string, bool>? SessionRunningBroadcast;
@@ -110,6 +128,14 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         _provider = new RoutingProvider(settings);
         settings.Changed += OnSettingsChanged;
 
+        // Skills: resolve the directory (env > settings > anchor), migrate a pending
+        // directory change BEFORE the catalog scans, then load the catalog.
+        // 环境变量指定的目录跳过迁移（测试隔离实例保持干净，不消费待迁移标记）。
+        SkillHome = ResolveSkillHome(settings);
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MYAGENT_SKILLS")))
+            SkillHomeMigration.Run(SkillHome, settings);
+        Skills = new SkillCatalog(SkillHome);
+
         Subagents = new SubagentRuntime(CreateChildAgent, maxDepth: 2, maxActive: 8);
         Jobs = new JobRegistry(id => _live.TryGetValue(id, out var l) ? l.Session : null);
         Workflows = new WorkflowService(Subagents);
@@ -120,7 +146,13 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         ExitPlanTool = new ExitPlanModeTool(Plans, Questions);
 
         _promptAssembler.DynamicSections = session =>
-            Plans.IsActive(session) ? [Plans.PolicySection] : [];
+        {
+            var sections = new List<string>();
+            if (Plans.IsActive(session)) sections.Add(Plans.PolicySection);
+            var catalog = RenderSkillCatalog();
+            if (catalog.Length > 0) sections.Add(catalog);
+            return sections;
+        };
         ExitPlanTool.PlanSubmitted += (sid, plan) =>
             SessionEventBroadcast?.Invoke(sid, FeatureEvent(SessionEventTypes.PlanSubmitted, new { plan }));
 
@@ -225,6 +257,8 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
             Model = settings.Model,
             ThinkingEnabled = settings.Thinking,
             ContextWindow = settings.ContextWindow,
+            // 输出上限按模型设置（不再由 Provider 硬压 8192）。
+            MaxTokens = settings.MaxOutputTokens,
         };
         var tools = new ToolRegistry();
         // Enforcing families share ONE ToolSandbox so bash and fs escalate identically.
@@ -263,6 +297,8 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         tools.Register(new SendMessageTool(Subagents));
         tools.Register(new InterruptAgentTool(Subagents));
         tools.Register(new WaitAgentTool(Subagents, id => _live.TryGetValue(id, out var l) ? l.Agent : null));
+        // skills（全局指令包；目录注入走 DynamicSections，正文经 skill 工具按需加载）
+        tools.Register(new SkillTool(Skills, SkillActivations, IsSkillDisabled));
 
         var agent = new Agent(session, _provider, tools, _promptAssembler, options);
         var live = new LiveSession { Session = session, Agent = agent, Options = options };
@@ -279,6 +315,12 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         agent.AfterTurnAsync = (s, stop, ct) => GoalDriver.OnAfterTurnAsync(s, stop, ct);
         // Policy narration travels in the per-request runtime-context snapshot (cache-safe).
         agent.RuntimeContextSections = s => Permissions.RenderContext(s);
+        // Skill allowed-tools whitelist: gates every tool call while a skill is active;
+        // cleared when the turn settles so it never leaks into the next conversation turn.
+        agent.ToolGate = toolName => SkillActivations.IsToolAllowed(session.Id, toolName)
+            ? null
+            : ToolResult.Error(SkillActivations.DenyMessage(session.Id, toolName), "skill_tool_blocked");
+        agent.TurnSettled = _ => SkillActivations.Clear(session.Id);
 
         agent.EventAppended += evt => SessionEventBroadcast?.Invoke(session.Id, evt);
         agent.AssistantStream += chunk => SessionStreamBroadcast?.Invoke(session.Id, chunk);
@@ -316,6 +358,29 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         Data = System.Text.Json.JsonSerializer.SerializeToElement(data, Core.Session.JsonOptions),
     };
 
+    public bool IsSkillDisabled(string name) =>
+        Settings.Current.DisabledSkills.Contains(name, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>重扫技能目录（设置页"刷新"用）。目录路径本身重启才变，这里只重读内容。</summary>
+    public void ReloadSkills() => Skills.Reload();
+
+    /// <summary>系统提示词里的技能目录（渐进披露第一级：只有 name+description，
+    /// 正文经 skill 工具按需加载）。禁用与 disable-model-invocation 的技能不进目录——
+    /// 后者仍可被用户 /技能名 手动触发。走 DynamicSections，启用/禁用即时生效。</summary>
+    private string RenderSkillCatalog()
+    {
+        var lines = Skills.Active
+            .Where(s => !s.DisableModelInvocation && !IsSkillDisabled(s.Name))
+            .Select(s => $"- {s.Name}: {(s.Description.Length > 0 ? s.Description : "(no description)")}")
+            .ToList();
+        if (lines.Count == 0) return "";
+        return "<available-skills>\n" +
+               "Reusable instruction packages. When the user's task matches a skill's description, " +
+               "call the skill tool with its name FIRST, then follow the returned instructions.\n" +
+               string.Join("\n", lines) +
+               "\n</available-skills>";
+    }
+
     private void OnSettingsChanged()
     {
         var settings = Settings.Current;
@@ -324,6 +389,7 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
             live.Options.Model = settings.Model;
             live.Options.ThinkingEnabled = settings.Thinking;
             live.Options.ContextWindow = settings.ContextWindow;
+            live.Options.MaxTokens = settings.MaxOutputTokens;
             AttachCompactor(live, settings);
         }
         // The default preset applies to FUTURE sessions; live sessions keep their durable knobs.

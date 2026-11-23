@@ -26,6 +26,12 @@ public sealed class HarnessSettings
     [JsonPropertyName("contextWindow")]
     public int ContextWindow { get; set; } = 1_048_576;
 
+    /// <summary>单次回复的最大输出 tokens（thinking + 正文 + 工具调用共享此配额）。
+    /// 填得过小会让长思考在正文开始前就被服务端截断（finish_reason=length）；
+    /// 按所配置模型的真实输出上限填写，例如 8192 / 32768 / 65536。</summary>
+    [JsonPropertyName("maxOutputTokens")]
+    public int MaxOutputTokens { get; set; } = 8192;
+
     [JsonPropertyName("effort")]
     public string Effort { get; set; } = "high";
 
@@ -74,6 +80,21 @@ public sealed class HarnessSettings
     /// 完成后清空。旧目录文件保留不删除。</summary>
     [JsonPropertyName("dataHomeMigrateFrom")]
     public string DataHomeMigrateFrom { get; set; } = "";
+
+    /// <summary>技能安装目录（全局技能，每个技能一个文件夹 + SKILL.md）。
+    /// 空串 = 默认锚点 ~/.myagent/skills，与数据目录完全分离；重启后生效。
+    /// MYAGENT_SKILLS 环境变量在运行时覆盖此项（测试隔离等场景）。</summary>
+    [JsonPropertyName("skillHome")]
+    public string SkillHome { get; set; } = "";
+
+    /// <summary>待迁移的旧技能目录。设置页更改 skillHome 时写入，
+    /// 下次启动把旧目录技能合并进新目录后清空。旧目录文件保留不删除。</summary>
+    [JsonPropertyName("skillHomeMigrateFrom")]
+    public string SkillHomeMigrateFrom { get; set; } = "";
+
+    /// <summary>被禁用的技能名列表（只记禁用项，默认全启用）。启用/禁用即时生效。</summary>
+    [JsonPropertyName("disabledSkills")]
+    public List<string> DisabledSkills { get; set; } = [];
 }
 
 public sealed class SettingsService
@@ -157,6 +178,10 @@ public sealed class SettingsService
                         if (property.Value.TryGetInt32(out var window) && window >= 8_192)
                             updated.ContextWindow = window;
                         break;
+                    case "maxOutputTokens":
+                        if (property.Value.TryGetInt32(out var outputTokens) && outputTokens >= 256)
+                            updated.MaxOutputTokens = outputTokens;
+                        break;
                     case "effort": updated.Effort = property.Value.GetString() ?? updated.Effort; break;
                     case "theme": updated.Theme = property.Value.GetString() ?? updated.Theme; break;
                     case "modelCatalog":
@@ -186,6 +211,23 @@ public sealed class SettingsService
                         var migrateFrom = property.Value.GetString() ?? "";
                         if (migrateFrom.Length == 0 || Path.IsPathFullyQualified(migrateFrom))
                             updated.DataHomeMigrateFrom = migrateFrom.TrimEnd('\\', '/');
+                        break;
+                    case "skillHome":
+                        var skillHome = property.Value.GetString() ?? "";
+                        if (skillHome.Length == 0 || Path.IsPathFullyQualified(skillHome))
+                            updated.SkillHome = skillHome.TrimEnd('\\', '/');
+                        break;
+                    case "skillHomeMigrateFrom":
+                        var skillMigrateFrom = property.Value.GetString() ?? "";
+                        if (skillMigrateFrom.Length == 0 || Path.IsPathFullyQualified(skillMigrateFrom))
+                            updated.SkillHomeMigrateFrom = skillMigrateFrom.TrimEnd('\\', '/');
+                        break;
+                    case "disabledSkills":
+                        updated.DisabledSkills = property.Value.EnumerateArray()
+                            .Select(v => v.GetString() ?? "")
+                            .Where(s => s.Length > 0)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToList();
                         break;
                     case "sandboxWritableRoots":
                         updated.SandboxWritableRoots = property.Value.EnumerateArray()

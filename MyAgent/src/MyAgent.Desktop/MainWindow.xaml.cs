@@ -17,16 +17,19 @@ public partial class MainWindow : Window
     /// > settings.json 的 dataHome（可写校验失败则回退锚点，设置页仍显示配置值）
     /// > 配置锚点 ~/.myagent。settings.json 永远住在锚点，不随数据目录移动。
     /// 生效目录确定后、SessionStore 打开之前先做数据迁移（旧目录合并进新目录），
-    /// 此时没有任何会话在运行/写文件，迁移是安全的。</summary>
+    /// 此时没有任何会话在运行/写文件，迁移是安全的。
+    /// 环境变量指定的目录完全跳过迁移（含兜底合并）：测试隔离实例必须保持干净，
+    /// 不能把锚点里的真实会话/定时任务复制进去，也不消费待迁移标记。</summary>
     private static SessionStore CreateStore()
     {
         var anchor = SessionStore.DefaultHome;
         var settings = new SettingsService(anchor);
         var env = Environment.GetEnvironmentVariable("MYAGENT_HOME");
+        if (!string.IsNullOrEmpty(env))
+            return new SessionStore(anchor, env);
         string dataHome;
-        if (!string.IsNullOrEmpty(env)) dataHome = env;
-        else if (settings.Current.DataHome is { Length: > 0 } configured &&
-                 SettingsService.TryProbeWritable(configured, out _))
+        if (settings.Current.DataHome is { Length: > 0 } configured &&
+            SettingsService.TryProbeWritable(configured, out _))
             dataHome = configured;
         else dataHome = anchor; // 盘符不在/权限丢失：回退默认，别让应用起不来
         DataHomeMigration.Run(anchor, dataHome, settings);
@@ -38,6 +41,12 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _autoScroll;
     private bool _nearBottom = true;
     private bool _programmaticScroll;
+
+    /// <summary>输入框草稿按会话隔离：切走时保存文本与光标，切回时恢复。
+    /// 只存在内存里（会话生命周期内），发送后清除。</summary>
+    private readonly Dictionary<string, (string Text, int Caret)> _inputDrafts = [];
+    private string? _inputDraftOwner;
+    private bool _restoringDraft;
 
     /// <summary>聊天滚动宿主：虚拟化改造后位于 ChatList 模板内，构造时解析一次。
     /// 原有贴底跟随/滚轮转发/ScrollToEnd 逻辑全部继续作用于这个实例。</summary>
@@ -65,6 +74,7 @@ public partial class MainWindow : Window
                 UpdateColumns();
             if (e.PropertyName is nameof(MainViewModel.CurrentChat))
             {
+                SwapInputDraft();
                 HookChat();
                 UpdateRows();
                 // 切换会话：恢复贴底跟随，并在布局完成后定位到最新消息。
@@ -101,6 +111,9 @@ public partial class MainWindow : Window
         // 无边框窗口最大化按显示器工作区铺满（WM_GETMINMAXINFO），
         // 系统任务栏不再压住底部界面；旧的 RootGrid.Margin=7 补偿 hack 一并移除。
         MaximizeInterop.Attach(this);
+        // 任务栏/Alt+Tab/标题栏图标：用 exe 内嵌 app.ico 的多尺寸帧覆写 WPF 的
+        // logo.png 降采样图标（Window.Icon 仍保留作句柄创建前的兜底）。
+        WindowIconInterop.Attach(this);
         StateChanged += (_, _) =>
         {
             var maximized = WindowState == WindowState.Maximized;
@@ -265,6 +278,12 @@ public partial class MainWindow : Window
         }
     }
 
+    private void ContinueTruncated_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: TruncationItem item })
+            _vm.ContinueAfterTruncation(item);
+    }
+
     private void ReasoningToggle_Click(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: ReasoningItem item })
@@ -284,7 +303,12 @@ public partial class MainWindow : Window
         e.Handled = true;
         if (sender is not FrameworkElement { DataContext: SessionRowVm row }) return;
         if (ConfirmWindow.Ask(this, "删除会话", $"删除会话「{row.Title}」？删除后不可恢复。", "删除", danger: true))
+        {
+            // 会话没了，草稿一并丢弃；owner 置空避免切换通知把当前文本存回已删会话。
+            _inputDrafts.Remove(row.Id);
+            if (_inputDraftOwner == row.Id) _inputDraftOwner = null;
             _vm.DeleteSession(row.Id);
+        }
     }
 
     private void DeleteWorkspace_Click(object sender, RoutedEventArgs e)
@@ -309,6 +333,34 @@ public partial class MainWindow : Window
         e.Handled = true;
         if (sender is FrameworkElement { DataContext: WorkspaceGroupVm { Path: { } path } })
             _vm.NewSession(path);
+    }
+
+    /// <summary>编辑工作区自定义提示词：打开 AGENTS.md（不存在则创建骨架模板），
+    /// 用系统默认编辑器。内容经 SystemPromptAssembler 全量注入系统提示词（不截断）。</summary>
+    private void EditWorkspacePrompt_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is not FrameworkElement { DataContext: WorkspaceGroupVm { Path: { } path } group }) return;
+        try
+        {
+            var file = System.IO.Path.Combine(path, "AGENTS.md");
+            if (!System.IO.File.Exists(file))
+            {
+                // CLAUDE.md 已存在时不新建 AGENTS.md（注入优先级 AGENTS.md > CLAUDE.md，避免遮蔽）。
+                var claude = System.IO.Path.Combine(path, "CLAUDE.md");
+                if (System.IO.File.Exists(claude)) file = claude;
+                else System.IO.File.WriteAllText(file, $"# {group.Name} 工作区指令\n");
+            }
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = file,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            ConfirmWindow.Ask(this, "无法打开工作区提示词", $"打开/创建 AGENTS.md 失败：{ex.Message}", "知道了", confirmOnly: true);
+        }
     }
 
     private void WorkspacePickerChip_Click(object sender, RoutedEventArgs e) => WorkspacePicker.IsOpen = true;
@@ -344,6 +396,30 @@ public partial class MainWindow : Window
     }
 
     private void TogglePlanMode_Click(object sender, RoutedEventArgs e) => _vm.TogglePlanMode();
+
+    /// <summary>复制一条 LLM 回复的 Markdown 原文（悬停"复制"按钮）。</summary>
+    private void CopyMarkdown_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: MarkdownItem item } btn || item.Text.Length == 0) return;
+        try { Clipboard.SetText(item.Text); } catch { return; /* 剪贴板被占用时静默 */ }
+        btn.Content = "已复制";
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+        timer.Tick += (_, _) => { btn.Content = "复制"; timer.Stop(); };
+        timer.Start();
+    }
+
+    private void CopyPlan_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.LatestPlanText is not { Length: > 0 } plan) return;
+        try { Clipboard.SetText(plan); } catch { /* 剪贴板被占用时静默 */ }
+        if (sender is Button btn)
+        {
+            btn.Content = "已复制";
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+            timer.Tick += (_, _) => { btn.Content = "复制"; timer.Stop(); };
+            timer.Start();
+        }
+    }
     private void ExitPlanMode_Click(object sender, RoutedEventArgs e) => _vm.ExitPlanMode();
 
     private void GoalEdit_Click(object sender, RoutedEventArgs e)
@@ -374,6 +450,36 @@ public partial class MainWindow : Window
         // Alt 组合键在 WPF 中作为系统键到达：Key == Key.System，真实键在 SystemKey。
         // IME 组词中的回车是 Key.ImeProcessed，不等于 Enter，天然不会误发送。
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
+
+        // / 技能补全浮层打开时优先接管按键：↑↓ 选择、Enter/Tab 确认、Esc 关闭。
+        // Enter 在浮层打开时不发送（无论 sendKey 设置如何）。
+        if (SkillPopup.IsOpen)
+        {
+            switch (key)
+            {
+                case Key.Up:
+                    if (SkillSuggestList.Items.Count > 0)
+                        SkillSuggestList.SelectedIndex = Math.Max(0, SkillSuggestList.SelectedIndex - 1);
+                    e.Handled = true;
+                    return;
+                case Key.Down:
+                    if (SkillSuggestList.Items.Count > 0)
+                        SkillSuggestList.SelectedIndex = Math.Min(SkillSuggestList.Items.Count - 1, SkillSuggestList.SelectedIndex + 1);
+                    e.Handled = true;
+                    return;
+                case Key.Enter when Keyboard.Modifiers == ModifierKeys.None:
+                case Key.Tab:
+                    CommitSkillSuggestion();
+                    e.Handled = true;
+                    return;
+                case Key.Escape:
+                    _slashDismissedToken = CurrentSlashToken();
+                    CloseSkillPopup();
+                    e.Handled = true;
+                    return;
+            }
+        }
+
         if (key != Key.Enter) return;
 
         var mods = Keyboard.Modifiers;
@@ -400,6 +506,136 @@ public partial class MainWindow : Window
         };
     }
 
+    /* ===== / 技能补全 ===== */
+
+    private sealed record SkillSuggestVm(string Name, string Display, string Hint, string Description);
+
+    /// <summary>Esc 关闭后记住当时的 token，避免 TextChanged 立即重开；token 变化后自动复位。</summary>
+    private string? _slashDismissedToken;
+
+    /// <summary>行首 / 且光标仍在首个 token 内时返回过滤前缀（可为空串）；否则 null。
+    /// 行中出现的 /、已输入空白（开始写补充说明）都不触发。</summary>
+    private string? CurrentSlashToken()
+    {
+        var text = InputBox.Text;
+        if (text.Length == 0 || text[0] != '/') return null;
+        var uptoCaret = text[..Math.Min(InputBox.CaretIndex, text.Length)];
+        // 设置 Text 会同步触发 TextChanged 且光标瞬时为 0（如补全确认时），
+        // 此时 uptoCaret 为空串，不能再切 [1..]，否则 ArgumentOutOfRangeException。
+        if (uptoCaret.Length < 1) return null;
+        if (uptoCaret.Any(char.IsWhiteSpace)) return null;
+        return uptoCaret[1..];
+    }
+
+    /// <summary>会话切换时交换输入框草稿：旧会话的文本+光标存入字典，新会话的草稿恢复。
+    /// 挂在 CurrentChat 变更通知上（SelectSession/归档/删除都会触发），
+    /// 此时 _vm.CurrentId 已是新会话，_inputDraftOwner 还记着旧会话。</summary>
+    private void SwapInputDraft()
+    {
+        if (_inputDraftOwner is { } old)
+        {
+            if (InputBox.Text.Length > 0)
+                _inputDrafts[old] = (InputBox.Text, InputBox.CaretIndex);
+            else
+                _inputDrafts.Remove(old);
+        }
+        _inputDraftOwner = _vm.CurrentId;
+        var draft = _vm.CurrentId is { } id && _inputDrafts.TryGetValue(id, out var d)
+            ? d : (Text: "", Caret: 0);
+        _restoringDraft = true;
+        try
+        {
+            InputBox.Text = draft.Text;
+            InputBox.CaretIndex = Math.Min(draft.Caret, InputBox.Text.Length);
+        }
+        finally { _restoringDraft = false; }
+        // 恢复的草稿若以 / 开头，TextChanged 里被抑制的补全在这里重新评估。
+        InputBox_TextChanged(InputBox, null!);
+    }
+
+    private void InputBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        // 恢复草稿过程中的瞬时文本变化不参与 / 补全判定（光标可能还在 0）。
+        if (_restoringDraft) return;
+        // 实时保存草稿：即使未经会话切换（如崩溃前），字典里也始终是最新文本。
+        if (_inputDraftOwner is { } owner)
+        {
+            if (InputBox.Text.Length > 0)
+                _inputDrafts[owner] = (InputBox.Text, InputBox.CaretIndex);
+            else
+                _inputDrafts.Remove(owner);
+        }
+        var token = CurrentSlashToken();
+        if (token is null)
+        {
+            _slashDismissedToken = null;
+            CloseSkillPopup();
+            return;
+        }
+        if (string.Equals(token, _slashDismissedToken, StringComparison.Ordinal)) return;
+        _slashDismissedToken = null;
+        var candidates = _vm.SlashCandidates(token)
+            .Select(s => new SkillSuggestVm(
+                s.Name, "/" + s.Name,
+                s.ArgumentHint ?? (s.DisableModelInvocation ? "仅手动触发" : ""),
+                s.Description.Length > 0 ? s.Description : "（无描述）"))
+            .ToList();
+        if (candidates.Count == 0)
+        {
+            CloseSkillPopup();
+            return;
+        }
+        SkillSuggestList.ItemsSource = candidates;
+        SkillSuggestList.SelectedIndex = 0;
+        SkillPopup.IsOpen = true;
+    }
+
+    private void InputBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        // 焦点移进补全列表（鼠标点选）不关闭；移到别处才关。
+        if (e.NewFocus is DependencyObject focus)
+        {
+            for (DependencyObject? node = focus; node is not null;
+                 node = node is Visual or System.Windows.Media.Media3D.Visual3D
+                     ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node))
+            {
+                if (ReferenceEquals(node, SkillSuggestList)) return;
+            }
+        }
+        CloseSkillPopup();
+    }
+
+    private void SkillSuggest_MouseClick(object sender, MouseButtonEventArgs e)
+    {
+        for (var node = e.OriginalSource as DependencyObject; node is not null && node != SkillSuggestList;
+             node = node is Visual or System.Windows.Media.Media3D.Visual3D
+                 ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node))
+        {
+            if (node is ListBoxItem { DataContext: SkillSuggestVm row })
+            {
+                SkillSuggestList.SelectedItem = row;
+                CommitSkillSuggestion();
+                e.Handled = true;
+                return;
+            }
+        }
+    }
+
+    private void CommitSkillSuggestion()
+    {
+        if (SkillSuggestList.SelectedItem is not SkillSuggestVm row)
+        {
+            CloseSkillPopup();
+            return;
+        }
+        InputBox.Text = "/" + row.Name + " ";
+        InputBox.CaretIndex = InputBox.Text.Length;
+        CloseSkillPopup();
+        InputBox.Focus();
+    }
+
+    private void CloseSkillPopup() => SkillPopup.IsOpen = false;
+
     private void SendOrCancel()
     {
         if (_vm.CurrentChat?.IsRunning == true)
@@ -407,12 +643,16 @@ public partial class MainWindow : Window
             _vm.Cancel();
             return;
         }
+        CloseSkillPopup();
         var text = InputBox.Text;
         if (string.IsNullOrWhiteSpace(text)) return;
         // 用户主动发送消息：无论之前滚到哪里，都恢复贴底跟随，立即看到自己的消息与回复。
         _nearBottom = true;
         _vm.Send(text);
         InputBox.Clear();
+        // 已发送的文本不再作为草稿保留（含 Send 内部新建会话导致 owner 变化的情况）。
+        if (_inputDraftOwner is { } sent) _inputDrafts.Remove(sent);
+        if (_vm.CurrentId is { } cur) _inputDrafts.Remove(cur);
         InputBox.Focus();
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, ScrollToEndSticky);
     }

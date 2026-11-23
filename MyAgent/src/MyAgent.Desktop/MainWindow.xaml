@@ -1,4 +1,7 @@
-﻿<Window x:Class="MyAgent.Desktop.MainWindow"
+﻿<!-- Icon="Assets/logo.png" 仅作句柄创建前的兜底；运行时任务栏/Alt+Tab/标题栏图标由
+     WindowIconInterop 用 exe 内嵌 app.ico 的多尺寸帧经 WM_SETICON 接管（WPF 会把
+     256px PNG 降采样成 24/48px，小图标发虚）。改图标需同时更新 app.ico 与 logo.png。 -->
+<Window x:Class="MyAgent.Desktop.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:MyAgent.Desktop"
@@ -29,6 +32,8 @@
         <StreamGeometry x:Key="SidebarGeo">M2,3 h12 v10 h-12 z M6,3 L6,13</StreamGeometry>
         <StreamGeometry x:Key="RightbarGeo">M2,3 h12 v10 h-12 z M10,3 L10,13</StreamGeometry>
         <StreamGeometry x:Key="PencilGeo">M11,2.5 l2.5,2.5 L5,13.5 H2.5 V11 z</StreamGeometry>
+        <!-- 摊开的书：工作区指令手册（AGENTS.md）。不用铅笔——铅笔已是"重命名会话"的语义，避免混淆。 -->
+        <StreamGeometry x:Key="BookOpenGeo">M8,3.5 C6.5,2.5 4,2.5 2,3.5 v9 c2,-1 4.5,-1 6,0 c1.5,-1 4,-1 6,0 v-9 c-2,-1 -4.5,-1 -6,0 z M8,3.5 v9</StreamGeometry>
         <StreamGeometry x:Key="ArchiveGeo">M2,3 h12 v3 h-12 z M3.5,6 v7 h9 V6 M6.5,8.5 L9.5,8.5</StreamGeometry>
         <StreamGeometry x:Key="FolderPlusGeo">M1.5,3.5 h4 l1.5,2 h7.5 v8 h-13 z M8,7.5 v4 M6,9.5 h4</StreamGeometry>
         <StreamGeometry x:Key="SearchGeo">M7,2.5 a4.5,4.5 0 1 0 0.01,0 M10.5,10.5 L14,14</StreamGeometry>
@@ -163,10 +168,38 @@
             </Border>
         </DataTemplate>
 
+        <DataTemplate DataType="{x:Type local:TruncationItem}">
+            <Border Margin="0,12" Padding="12,8" CornerRadius="12" Background="{DynamicResource BgLayer2}"
+                    BorderBrush="{DynamicResource Warning}" BorderThickness="1">
+                <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="继续" Click="ContinueTruncated_Click" Cursor="Hand"
+                            Visibility="{Binding ShowContinue, Converter={StaticResource BoolVis}}"
+                            Background="{DynamicResource Warning}" BorderThickness="0"
+                            Foreground="White" FontSize="12" Padding="12,5" Margin="10,0,0,0"
+                            VerticalAlignment="Center" ToolTip="让模型从断点继续输出" />
+                    <TextBlock Text="{Binding Text}" FontSize="12.5" TextWrapping="Wrap"
+                               Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" />
+                </DockPanel>
+            </Border>
+        </DataTemplate>
+
         <DataTemplate DataType="{x:Type local:MarkdownItem}">
-            <FlowDocumentScrollViewer Document="{Binding Text, Converter={StaticResource Markdown}}"
-                                      VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Disabled"
-                                      Background="Transparent" BorderThickness="0" Padding="0" />
+            <Grid>
+                <FlowDocumentScrollViewer Document="{Binding Text, Converter={StaticResource Markdown}}"
+                                          VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Disabled"
+                                          Background="Transparent" BorderThickness="0" Padding="0" />
+                <!-- 悬停显示的复制按钮：一键复制这条回复的 Markdown 原文 -->
+                <Button x:Name="CopyMdBtn" Content="复制" Click="CopyMarkdown_Click" Cursor="Hand"
+                        HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,2,0,0"
+                        Opacity="0" FontSize="11" Padding="10,3"
+                        Background="{DynamicResource BgLayer2}" BorderThickness="0"
+                        Foreground="{DynamicResource TextSecondary}" ToolTip="复制这条回复的 Markdown 原文" />
+            </Grid>
+            <DataTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="CopyMdBtn" Property="Opacity" Value="1" />
+                </Trigger>
+            </DataTemplate.Triggers>
         </DataTemplate>
 
         <DataTemplate DataType="{x:Type local:ReasoningItem}">
@@ -363,6 +396,21 @@
                                             <StopStoryboard BeginStoryboardName="RowPulse" />
                                         </DataTrigger.ExitActions>
                                     </DataTrigger>
+                                    <!-- 等待用户审批（沙箱提权/计划审批）：亮黄 + 较慢呼吸，压过运行色。
+                                         灰=空闲，主题色闪=干活中，亮黄闪=卡着等你审批。 -->
+                                    <DataTrigger Binding="{Binding NeedsAttention}" Value="True">
+                                        <Setter Property="Fill" Value="#FFD60A" />
+                                        <DataTrigger.EnterActions>
+                                            <BeginStoryboard Name="AttentionPulse">
+                                                <Storyboard RepeatBehavior="Forever">
+                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity" From="1" To="0.3" Duration="0:0:0.9" AutoReverse="True" />
+                                                </Storyboard>
+                                            </BeginStoryboard>
+                                        </DataTrigger.EnterActions>
+                                        <DataTrigger.ExitActions>
+                                            <StopStoryboard BeginStoryboardName="AttentionPulse" />
+                                        </DataTrigger.ExitActions>
+                                    </DataTrigger>
                                 </Style.Triggers>
                             </Style>
                         </Ellipse.Style>
@@ -487,9 +535,16 @@
              WorkspaceTreeItem（组有该属性）；给子项用它会报 BindingExpression path error。 -->
         <HierarchicalDataTemplate DataType="{x:Type local:WorkspaceGroupVm}" ItemsSource="{Binding Children}"
                                   ItemContainerStyle="{StaticResource SessionTreeItem}">
-            <DockPanel Margin="0,2" MinHeight="26" Loaded="GroupRow_Loaded">
+            <!-- Background 必须显式 Transparent：null 不参与命中测试，鼠标落在行内空白处
+                     时 IsMouseOver 不会触发，GroupActions（铅笔/加会话/删除）无法浮现。 -->
+                <DockPanel Margin="0,2" MinHeight="26" Background="Transparent" Loaded="GroupRow_Loaded">
                 <StackPanel x:Name="GroupActions" DockPanel.Dock="Right" Orientation="Horizontal"
                             Opacity="0" IsHitTestVisible="False">
+                    <Button Style="{StaticResource IconButton}" Width="24" Height="24"
+                            Click="EditWorkspacePrompt_Click" ToolTip="{Binding PromptStatusText}"
+                            AutomationProperties.Name="编辑工作区提示词">
+                        <Path Data="{StaticResource BookOpenGeo}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.4" Width="13" Height="13" Stretch="Uniform" />
+                    </Button>
                     <Button Style="{StaticResource IconButton}" Width="24" Height="24"
                             Click="NewSessionInWorkspace_Click" ToolTip="在此工作区新建会话">
                         <Path Data="{StaticResource PlusGeo}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6" Width="12" Height="12" Stretch="Uniform" />
@@ -1003,6 +1058,60 @@
                             <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.05" Color="#0F1115" />
                         </Border.Effect>
                         <StackPanel>
+                            <!-- / 技能补全：行首 / 触发，输入过滤，↑↓ 选择，Enter/Tab 确认，Esc 关闭 -->
+                            <Popup x:Name="SkillPopup" PlacementTarget="{Binding ElementName=InputCard}"
+                                   Placement="Top" StaysOpen="True" AllowsTransparency="True"
+                                   PopupAnimation="Fade">
+                                <Border Background="{DynamicResource MenuSurface}" BorderBrush="{DynamicResource BorderL2}"
+                                        BorderThickness="1" CornerRadius="12" Padding="6" Margin="8"
+                                        MinWidth="360" MaxWidth="560">
+                                    <Border.Effect>
+                                        <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.18" Color="#0F1115" />
+                                    </Border.Effect>
+                                    <ListBox x:Name="SkillSuggestList" Background="Transparent" BorderThickness="0"
+                                             MaxHeight="260" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                             PreviewMouseLeftButtonUp="SkillSuggest_MouseClick">
+                                        <ListBox.ItemContainerStyle>
+                                            <Style TargetType="ListBoxItem">
+                                                <Setter Property="Padding" Value="10,7" />
+                                                <Setter Property="Cursor" Value="Hand" />
+                                                <Setter Property="Template">
+                                                    <Setter.Value>
+                                                        <ControlTemplate TargetType="ListBoxItem">
+                                                            <Border x:Name="Bd" Background="Transparent" CornerRadius="8"
+                                                                    Padding="{TemplateBinding Padding}">
+                                                                <ContentPresenter />
+                                                            </Border>
+                                                            <ControlTemplate.Triggers>
+                                                                <Trigger Property="IsSelected" Value="True">
+                                                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgLayer2}" />
+                                                                </Trigger>
+                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgLayer2}" />
+                                                                </Trigger>
+                                                            </ControlTemplate.Triggers>
+                                                        </ControlTemplate>
+                                                    </Setter.Value>
+                                                </Setter>
+                                            </Style>
+                                        </ListBox.ItemContainerStyle>
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel>
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="{Binding Display}" FontSize="13" FontWeight="Medium"
+                                                                   Foreground="{DynamicResource TextPrimary}" />
+                                                        <TextBlock Text="{Binding Hint}" FontSize="11.5" Margin="8,0,0,0"
+                                                                   VerticalAlignment="Center" Foreground="{DynamicResource TextTertiary}" />
+                                                    </StackPanel>
+                                                    <TextBlock Text="{Binding Description}" FontSize="11.5" TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource TextSecondary}" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </Border>
+                            </Popup>
                             <Grid>
                                 <!-- MinHeight：默认约两行的输入空间，随内容继续长高至 MaxHeight 后内滚 -->
                                 <TextBox x:Name="InputBox" AcceptsReturn="True" TextWrapping="Wrap"
@@ -1010,7 +1119,9 @@
                                          Background="Transparent" BorderThickness="0" FontSize="14"
                                          VerticalContentAlignment="Top"
                                          VerticalScrollBarVisibility="Auto" Padding="0,0,0,4"
-                                         PreviewKeyDown="InputBox_PreviewKeyDown" />
+                                         PreviewKeyDown="InputBox_PreviewKeyDown"
+                                         TextChanged="InputBox_TextChanged"
+                                         LostKeyboardFocus="InputBox_LostKeyboardFocus" />
                                 <TextBlock Text="给 MyAgent 发送消息…" Foreground="{DynamicResource TextTertiary}"
                                            IsHitTestVisible="False" FontSize="14" Padding="2,0,0,4">
                                     <TextBlock.Style>
@@ -1333,18 +1444,50 @@
                 </TabItem>
                 <!-- plan -->
                 <TabItem Header="计划">
-                    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12">
-                        <StackPanel>
-                            <TextBlock Text="计划协作模式" FontSize="13" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,10" />
-                            <TextBlock Text="进入后 Agent 先探索与规划，提交方案经你确认后再执行。" FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,14" />
-                            <Border Background="{DynamicResource BgLayer2}" CornerRadius="8" Padding="8,5" HorizontalAlignment="Left" Margin="0,0,0,10">
-                                <TextBlock Text="{Binding PlanStatusText}" FontSize="12" Foreground="{DynamicResource Accent}" />
-                            </Border>
-                            <Button Content="切换计划模式" Click="TogglePlanMode_Click" HorizontalAlignment="Left"
-                                    Background="{DynamicResource AccentSoft}" Foreground="{DynamicResource Accent}"
-                                    BorderThickness="0" Padding="12,6" Cursor="Hand" FontSize="12" />
-                        </StackPanel>
-                    </ScrollViewer>
+                    <DockPanel>
+                        <Border DockPanel.Dock="Top" BorderBrush="{DynamicResource BorderL1}" BorderThickness="0,0,0,1" Padding="12,10">
+                            <StackPanel>
+                                <TextBlock Text="计划协作模式" FontSize="13" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,6" />
+                                <TextBlock Text="进入后 Agent 先探索与规划，提交方案经你确认后再执行。" FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,10" />
+                                <DockPanel>
+                                    <Button DockPanel.Dock="Right" Content="切换计划模式" Click="TogglePlanMode_Click"
+                                            Background="{DynamicResource AccentSoft}" Foreground="{DynamicResource Accent}"
+                                            BorderThickness="0" Padding="12,6" Cursor="Hand" FontSize="12" />
+                                    <Border Background="{DynamicResource BgLayer2}" CornerRadius="8" Padding="8,5"
+                                            HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,0,8,0">
+                                        <TextBlock Text="{Binding PlanStatusText}" FontSize="12" Foreground="{DynamicResource Accent}" />
+                                    </Border>
+                                </DockPanel>
+                            </StackPanel>
+                        </Border>
+                        <!-- 最新提交的计划：折叠自 plan/submitted 事件，完整 Markdown 渲染 -->
+                        <Grid>
+                            <TextBlock Text="尚无提交的计划。&#10;开启计划模式后，Agent 规划完成会经 exit_plan_mode 提交完整方案，显示在这里。"
+                                       FontSize="12" Foreground="{DynamicResource TextTertiary}" TextWrapping="Wrap"
+                                       Margin="16,20" VerticalAlignment="Top"
+                                       Visibility="{Binding HasLatestPlan, Converter={StaticResource BoolVis}, ConverterParameter=invert}" />
+                            <DockPanel Visibility="{Binding HasLatestPlan, Converter={StaticResource BoolVis}}">
+                                <Border DockPanel.Dock="Top" Padding="12,8" BorderBrush="{DynamicResource BorderL1}" BorderThickness="0,0,0,1">
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right" Content="复制" Click="CopyPlan_Click" Cursor="Hand" FontSize="11"
+                                                Background="{DynamicResource BgLayer2}" BorderThickness="0"
+                                                Foreground="{DynamicResource TextSecondary}" Padding="10,3" />
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="最新计划" FontSize="12" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center" />
+                                            <Border Background="{DynamicResource AccentSoft}" CornerRadius="6" Padding="6,2" Margin="8,0,0,0">
+                                                <TextBlock Text="{Binding LatestPlanStatusText}" FontSize="11"
+                                                           Foreground="{DynamicResource Accent}" />
+                                            </Border>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                                <FlowDocumentScrollViewer Document="{Binding LatestPlanText, Converter={StaticResource Markdown}}"
+                                                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                                          Background="Transparent" BorderThickness="0" Padding="8,4" />
+                            </DockPanel>
+                        </Grid>
+                    </DockPanel>
                 </TabItem>
                 <!-- team -->
                 <TabItem Header="团队">

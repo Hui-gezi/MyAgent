@@ -47,6 +47,24 @@ public sealed class ErrorItem : ChatItem
     public required string Text { get; init; }
 }
 
+/// <summary>输出达到 max_tokens 被截断的可见提示（turn/end stopReason=max-tokens）。
+/// 附带「继续」按钮续写；新回合开始后按钮隐藏（历史提示保留）。</summary>
+public sealed class TruncationItem : ChatItem
+{
+    private bool _isResolved;
+
+    public required string Text { get; init; }
+
+    /// <summary>后续已有新回合（继续/新消息），本条提示不再提供「继续」。</summary>
+    public bool IsResolved
+    {
+        get => _isResolved;
+        set { if (Set(ref _isResolved, value)) Raise(nameof(ShowContinue)); }
+    }
+
+    public bool ShowContinue => !IsResolved;
+}
+
 public sealed class ProcessGroupItem : ChatItem
 {
     private bool _isEnded;
@@ -80,6 +98,7 @@ public sealed class ProcessGroupItem : ChatItem
             if (StopReason == "cancelled") return "已停止";
             if (StopReason == "error") return "执行出错";
             if (StopReason == "interrupted") return "已中断";
+            if (StopReason == "max-tokens") return "输出被截断（达到输出上限）";
             var seconds = EndTime is { } end ? Math.Max(1, (int)Math.Round((end - StartTime).TotalSeconds)) : 0;
             return $"Worked for {seconds}s";
         }
@@ -224,6 +243,28 @@ public sealed class WorkspaceGroupVm : ViewModelBase
     public bool IsUngrouped => Path is null;
     public ObservableCollection<SessionRowVm> Children { get; } = [];
     public bool IsExpanded { get => _isExpanded; set => Set(ref _isExpanded, value); }
+
+    /// <summary>工作区自定义提示词（AGENTS.md/CLAUDE.md）注入状态，铅笔按钮 Tooltip 用。</summary>
+    public string PromptStatusText => GetPromptStatus(Path);
+
+    public static string GetPromptStatus(string? workspacePath)
+    {
+        if (workspacePath is null) return "未分组会话无工作区提示词";
+        foreach (var name in new[] { "AGENTS.md", "CLAUDE.md" })
+        {
+            try
+            {
+                var file = System.IO.Path.Combine(workspacePath, name);
+                if (!System.IO.File.Exists(file)) continue;
+                var length = new System.IO.FileInfo(file).Length;
+                return length == 0
+                    ? $"{name} 为空（未注入）。点击铅笔编辑。"
+                    : $"{name} 已注入（{length} 字节）。点击铅笔编辑。";
+            }
+            catch (System.IO.IOException) { }
+        }
+        return "未配置工作区提示词。点击铅笔创建 AGENTS.md。";
+    }
 }
 
 public sealed record WorkspacePickVm(WorkspaceEntry Entry, bool IsCurrent, string Display);
@@ -241,6 +282,10 @@ public sealed class SessionRowVm : ViewModelBase
     public string Title { get => _title; set => Set(ref _title, value); }
     public bool IsActive { get => _isActive; set => Set(ref _isActive, value); }
     public bool Running { get => _running; set => Set(ref _running, value); }
+
+    /// <summary>该会话有待用户审批的请求（沙箱提权/计划审批）：侧边栏小球亮黄闪烁。</summary>
+    public bool NeedsAttention { get => _needsAttention; set => Set(ref _needsAttention, value); }
+    private bool _needsAttention;
     public string TimeText => RelativeTime(UpdatedAt);
 
     public static string RelativeTime(DateTimeOffset time)
@@ -469,6 +514,9 @@ public sealed class ChatViewModel : ViewModelBase
         switch (evt.Type)
         {
             case SessionEventTypes.TurnStart:
+                // 新回合开始：旧的截断提示不再提供「继续」（历史提示保留可见）。
+                foreach (var stale in Items.OfType<TruncationItem>().Where(t => !t.IsResolved))
+                    stale.IsResolved = true;
                 Items.Add(new ProcessGroupItem
                 {
                     TurnId = data.TryGetProperty("turnId", out var tid) ? tid.GetString() : null,
@@ -478,14 +526,22 @@ public sealed class ChatViewModel : ViewModelBase
             case SessionEventTypes.TurnEnd:
             {
                 var turnId = data.TryGetProperty("turnId", out var endTid) ? endTid.GetString() : null;
+                var stopReason = data.TryGetProperty("stopReason", out var sr) ? sr.GetString() : null;
                 var group = Items.OfType<ProcessGroupItem>().LastOrDefault(g => g.TurnId == turnId);
                 if (group is not null)
                 {
                     group.EndTime = evt.Time;
-                    group.StopReason = data.TryGetProperty("stopReason", out var sr) ? sr.GetString() : null;
+                    group.StopReason = stopReason;
                     group.IsEnded = true;
                 }
                 ClearLive();
+                // 输出被 max_tokens 截断：模型没说完就被掐断（可能只有半截思考）。
+                // 可见提示 + 「继续」按钮，避免看起来像静默停止。
+                if (stopReason == "max-tokens")
+                    Items.Add(new TruncationItem
+                    {
+                        Text = "模型输出达到「最大输出 tokens」上限被截断，本轮提前结束。点「继续」从断点续写；若经常发生，可在 设置 → 模型 中调大输出上限。",
+                    });
                 break;
             }
             case SessionEventTypes.UserMessage:
@@ -693,10 +749,36 @@ public sealed class MainViewModel : ViewModelBase
     public string PlanStatusText => IsPlanPending
         ? (IsPlanTargetActive ? "计划模式：开启（下一步生效）" : "计划模式：关闭（下一步生效）")
         : (IsPlanTargetActive ? "计划模式：开启" : "计划模式：关闭");
+
+    /* ===== 最新提交的计划（右侧栏"计划"页展示，折叠自 plan/submitted 事件） ===== */
+
+    /// <summary>最近一次 exit_plan_mode 提交的完整计划 Markdown；null = 本会话还没有提交过计划。</summary>
+    public string? LatestPlanText { get => _latestPlanText; private set { if (Set(ref _latestPlanText, value)) { Raise(nameof(HasLatestPlan)); Raise(nameof(LatestPlanStatusText)); } } }
+    private string? _latestPlanText;
+    /// <summary>最近一次提交的状态：pending / approved / revision。</summary>
+    public string LatestPlanStatus { get => _latestPlanStatus; private set { if (Set(ref _latestPlanStatus, value)) Raise(nameof(LatestPlanStatusText)); } }
+    private string _latestPlanStatus = "";
+    public bool HasLatestPlan => !string.IsNullOrEmpty(LatestPlanText);
+    public string LatestPlanStatusText => LatestPlanStatus switch
+    {
+        "approved" => "已批准",
+        "revision" => "待修订（继续讨论中）",
+        "pending" => "待审批",
+        _ => "",
+    };
     public bool IsTeamEnabled { get => _isTeamEnabled; private set => Set(ref _isTeamEnabled, value); }
     private bool _isTeamEnabled;
 
-    // Pending plan review (mirrors PlanReviewPanel)
+    /* ===== 待审批请求：按会话隔离 =====
+     * 请求可能同时来自多个会话（各自阻塞等待）。全量记在字典里，
+     * 展示槽位（PendingQuestionId / PendingApprovalId）只装"当前会话"的那条——
+     * 面板因此只在发起请求的会话里出现，杜绝在 B 会话误批准 A 会话的提权。
+     * 后台会话的请求继续挂起，侧边栏小球亮黄提醒；切回即可处理。 */
+
+    private readonly Dictionary<string, (string SessionId, string Question, string Detail)> _pendingQuestions = new();
+    private readonly Dictionary<string, (string SessionId, string ToolName, string Reason)> _pendingApprovals = new();
+
+    // Pending plan review (mirrors PlanReviewPanel) — scoped to CurrentId.
     public string? PendingQuestionId
     {
         get => _pendingQuestionId;
@@ -709,7 +791,7 @@ public sealed class MainViewModel : ViewModelBase
     private string? _reviewQuestion;
     public bool HasPendingReview => PendingQuestionId is not null;
 
-    // Pending sandbox escalation approval (mirrors ui-approval ApprovalPanel).
+    // Pending sandbox escalation approval (mirrors ui-approval ApprovalPanel) — scoped to CurrentId.
     public string? PendingApprovalId
     {
         get => _pendingApprovalId;
@@ -721,6 +803,35 @@ public sealed class MainViewModel : ViewModelBase
     public string? ApprovalReason { get => _approvalReason; private set => Set(ref _approvalReason, value); }
     private string? _approvalReason;
     public bool HasPendingApproval => PendingApprovalId is not null;
+
+    /// <summary>把展示槽位刷新为当前会话的待决请求（没有则清空面板）。</summary>
+    private void RefreshPendingForCurrentSession()
+    {
+        var question = _pendingQuestions.FirstOrDefault(kv => kv.Value.SessionId == CurrentId);
+        PendingQuestionId = question.Value.SessionId is null ? null : question.Key;
+        ReviewQuestion = question.Value.SessionId is null ? null : question.Value.Question;
+        ReviewPlanText = question.Value.SessionId is null ? null : question.Value.Detail;
+
+        var approval = _pendingApprovals.FirstOrDefault(kv => kv.Value.SessionId == CurrentId);
+        PendingApprovalId = approval.Value.SessionId is null ? null : approval.Key;
+        ApprovalToolName = approval.Value.SessionId is null ? null : approval.Value.ToolName;
+        ApprovalReason = approval.Value.SessionId is null ? null : approval.Value.Reason;
+    }
+
+    /// <summary>同步侧边栏小球：有任何待决请求（审批/计划审批）的会话亮黄提醒。</summary>
+    private void UpdateAttentionDots()
+    {
+        var attention = _pendingQuestions.Values.Select(v => v.SessionId)
+            .Concat(_pendingApprovals.Values.Select(v => v.SessionId))
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var row in Sessions.SelectMany(g => g.Children))
+            row.NeedsAttention = attention.Contains(row.Id);
+    }
+
+    /// <summary>行重建（RefreshSessions）后恢复亮黄状态。</summary>
+    private bool SessionNeedsAttention(string id) =>
+        _pendingQuestions.Values.Any(v => v.SessionId == id) ||
+        _pendingApprovals.Values.Any(v => v.SessionId == id);
 
     // Permission preset selector (mirrors ui-permission-presets PermissionSelect).
     public ObservableCollection<PresetOptionVm> PermissionOptions { get; } = [];
@@ -745,8 +856,35 @@ public sealed class MainViewModel : ViewModelBase
     /// <summary>是否有任何对话正在运行（含后台/子代理会话）。设置页据此拦截数据目录修改。</summary>
     public bool AnySessionRunning => _manager.AnySessionRunning;
 
+    /* ===== skills ===== */
+
+    /// <summary>全部技能（含被禁用的，设置页要显示开关状态）。</summary>
+    public IReadOnlyList<MyAgent.Skills.SkillDef> ListSkills() => _manager.Skills.All;
+
+    /// <summary>重扫技能目录（设置页"刷新"/新建后调用）。</summary>
+    public void ReloadSkills() => _manager.ReloadSkills();
+
+    /// <summary>/ 补全候选：已启用的生效技能（含 disable-model-invocation——它们仅手动触发；
+    /// 同名冲突落选者不出现）。</summary>
+    public IReadOnlyList<MyAgent.Skills.SkillDef> SlashCandidates(string prefix)
+    {
+        var disabled = _settings.Current.DisabledSkills;
+        return [.. _manager.Skills.Active
+            .Where(s => !disabled.Contains(s.Name, StringComparer.OrdinalIgnoreCase))
+            .Where(s => s.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))];
+    }
+
     public ChatViewModel? CurrentChat { get => _currentChat; private set => Set(ref _currentChat, value); }
-    public string? CurrentId { get => _currentId; private set => Set(ref _currentId, value); }
+    public string? CurrentId
+    {
+        get => _currentId;
+        private set
+        {
+            if (!Set(ref _currentId, value)) return;
+            // 切换会话：审批/计划审批面板只展示归属当前会话的待决请求。
+            RefreshPendingForCurrentSession();
+        }
+    }
     public bool IsSidebarCollapsed { get => _isSidebarCollapsed; set => Set(ref _isSidebarCollapsed, value); }
     public bool IsRightbarOpen { get => _isRightbarOpen; set => Set(ref _isRightbarOpen, value); }
     public bool HasCurrentSession => CurrentId is not null;
@@ -783,28 +921,32 @@ public sealed class MainViewModel : ViewModelBase
         manager.SessionStreamBroadcast += (sid, chunk) => _dispatcher.BeginInvoke(() => OnSessionChunk(sid, chunk));
         manager.SessionRunningBroadcast += (sid, running) => _dispatcher.BeginInvoke(() => OnSessionRunning(sid, running));
 
-        // Plan review / approval requests raised by exit_plan_mode.
+        // Plan review / approval requests raised by exit_plan_mode — 按会话隔离。
         manager.Questions.QuestionRaised += (id, req) => _dispatcher.BeginInvoke(() =>
         {
-            PendingQuestionId = id;
-            ReviewQuestion = req.Question;
-            ReviewPlanText = req.Detail ?? "";
+            _pendingQuestions[id] = (req.SessionId ?? "", req.Question, req.Detail ?? "");
+            UpdateAttentionDots();
+            RefreshPendingForCurrentSession();
         });
         manager.Questions.QuestionCleared += id => _dispatcher.BeginInvoke(() =>
         {
-            if (PendingQuestionId == id) PendingQuestionId = null;
+            _pendingQuestions.Remove(id);
+            UpdateAttentionDots();
+            RefreshPendingForCurrentSession();
         });
 
-        // Sandbox escalation approval requests (mirrors ui-approval ApprovalPanel wiring).
+        // Sandbox escalation approval requests (mirrors ui-approval ApprovalPanel wiring) — 按会话隔离。
         manager.ApprovalInbox.Raised += (id, req) => _dispatcher.BeginInvoke(() =>
         {
-            PendingApprovalId = id;
-            ApprovalToolName = req.ToolName;
-            ApprovalReason = req.Reason ?? "";
+            _pendingApprovals[id] = (req.Session.Id, req.ToolName, req.Reason ?? "");
+            UpdateAttentionDots();
+            RefreshPendingForCurrentSession();
         });
         manager.ApprovalInbox.Cleared += id => _dispatcher.BeginInvoke(() =>
         {
-            if (PendingApprovalId == id) PendingApprovalId = null;
+            _pendingApprovals.Remove(id);
+            UpdateAttentionDots();
+            RefreshPendingForCurrentSession();
         });
 
         RefreshPermissionCatalog();
@@ -1008,6 +1150,7 @@ public sealed class MainViewModel : ViewModelBase
         Title = string.IsNullOrEmpty(summary.Title) ? "New Session" : summary.Title!,
         IsActive = summary.Id == CurrentId,
         Running = _manager.Get(summary.Id)?.Agent.IsRunning == true,
+        NeedsAttention = SessionNeedsAttention(summary.Id),
     };
 
     public void SelectSession(string id)
@@ -1109,6 +1252,9 @@ public sealed class MainViewModel : ViewModelBase
     public void Send(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
+        // /技能名 手动触发：展开为明确的加载指令（界面显示展开文本）。
+        // 未匹配 / 被禁用 / 非行首命令 → 原样发送，不吞用户消息。
+        text = MyAgent.Skills.SkillSlash.Expand(text, _manager.Skills, _settings.Current.DisabledSkills) ?? text;
         if (CurrentId is null)
         {
             var live = _manager.Create(null);
@@ -1119,6 +1265,17 @@ public sealed class MainViewModel : ViewModelBase
     }
 
     public void Cancel() => _manager.Get(CurrentId ?? "")?.Agent.Cancel();
+
+    /// <summary>截断提示上的「继续」：让模型从断点续写（半截输出已在事件流里，
+    /// 下一次请求自然带上）。会话正在运行时忽略，避免重复排队。</summary>
+    public void ContinueAfterTruncation(TruncationItem item)
+    {
+        if (CurrentId is not { } id) return;
+        var agent = _manager.Ensure(id).Agent;
+        if (agent.IsRunning) return;
+        item.IsResolved = true;
+        agent.Followup("上一条回复因达到输出上限被截断。请从被截断的位置继续，不要重复已输出的内容。");
+    }
 
     public void UpdateSettings(object patch)
     {
@@ -1236,6 +1393,22 @@ public sealed class MainViewModel : ViewModelBase
         IsPlanPending = plan.Pending;
         IsPlanTargetActive = plan.Pending ? !plan.Active : plan.Active;
         Raise(nameof(PlanStatusText));
+
+        // 最新提交的计划：取最后一条 plan/submitted（含 pending/approved/revision 状态）。
+        // 会话切换/事件刷新都会走到这里，右侧栏"计划"页据此渲染完整方案。
+        string? latestPlan = null;
+        var latestStatus = "";
+        foreach (var evt in session.Events)
+        {
+            if (evt.Type != SessionEventTypes.PlanSubmitted) continue;
+            if (evt.Data.TryGetProperty("plan", out var pt) && pt.GetString() is { Length: > 0 } text)
+            {
+                latestPlan = text;
+                latestStatus = evt.Data.TryGetProperty("status", out var st) ? st.GetString() ?? "pending" : "pending";
+            }
+        }
+        LatestPlanText = latestPlan;
+        LatestPlanStatus = latestStatus;
 
         TeamTasks.Clear();
         foreach (var task in _manager.Teams.List(session, limit: 100))

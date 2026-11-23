@@ -94,6 +94,8 @@
                                 Margin="0,4,0,0" Click="NavData_Click" />
                         <Button x:Name="NavArchive" Content="归档会话" Style="{StaticResource SettingsNavItem}"
                                 Margin="0,4,0,0" Click="NavArchive_Click" />
+                        <Button x:Name="NavSkills" Content="技能" Style="{StaticResource SettingsNavItem}"
+                                Margin="0,4,0,0" Click="NavSkills_Click" />
                     </StackPanel>
                 </Border>
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="24,16,24,24">
@@ -165,6 +167,10 @@
                             <TextBlock Text="上下文窗口（tokens）" FontSize="12.5" FontWeight="SemiBold" Margin="0,16,0,6" />
                             <TextBox x:Name="ContextWindowBox" FontSize="13" Padding="10,8" />
                             <TextBlock Text="所配置模型的真实上下文窗口，例如 131072（128K）或 1048576（1M）。填得过大会导致服务端先报上下文超限、本地压缩来不及触发。" FontSize="11.5"
+                                       Foreground="{DynamicResource TextTertiary}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                            <TextBlock Text="最大输出 tokens（单次回复）" FontSize="12.5" FontWeight="SemiBold" Margin="0,16,0,6" />
+                            <TextBox x:Name="MaxOutputTokensBox" FontSize="13" Padding="10,8" />
+                            <TextBlock Text="模型单次回复的输出上限，思考（thinking）、正文与工具调用共享此配额。按模型真实输出能力填写，例如 8192 / 32768 / 65536；填得过小会让长思考在正文开始前就被截断，本轮停止（可在对话中点「继续」续写）。" FontSize="11.5"
                                        Foreground="{DynamicResource TextTertiary}" Margin="0,4,0,0" TextWrapping="Wrap" />
                             <TextBlock Text="推理强度" FontSize="12.5" FontWeight="SemiBold" Margin="0,16,0,6" />
                             <ComboBox x:Name="EffortBox" FontSize="13" Padding="10,8">
@@ -310,6 +316,98 @@
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
+                        </StackPanel>
+                        <StackPanel x:Name="SkillsPanel" Visibility="Collapsed">
+                            <TextBlock Text="迁移 / skill 安装目录" FontSize="12.5" FontWeight="SemiBold" Margin="0,0,0,6" />
+                            <DockPanel>
+                                <Button x:Name="OpenSkillHomeBtn" DockPanel.Dock="Right" Content="打开"
+                                        Margin="8,0,0,0" Padding="12,8" FontSize="12.5" Click="OpenSkillHome_Click"
+                                        Cursor="Hand" Foreground="{DynamicResource TextPrimary}" ToolTip="在资源管理器中打开技能目录">
+                                    <Button.Template>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="{DynamicResource BgLayer1}" BorderBrush="{DynamicResource BorderL2}"
+                                                    BorderThickness="1" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Button.Template>
+                                </Button>
+                                <Border Background="{DynamicResource BgLayer1}" BorderBrush="{DynamicResource BorderL2}"
+                                        BorderThickness="1" CornerRadius="8" Padding="10,8">
+                                    <TextBlock x:Name="SkillHomeText" FontSize="12.5" TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center" />
+                                </Border>
+                            </DockPanel>
+                            <TextBlock x:Name="SkillHomeSourceText" FontSize="11.5" TextWrapping="Wrap" Margin="0,6,0,0"
+                                       Foreground="{DynamicResource TextTertiary}" />
+                            <TextBlock Text="每个技能一个文件夹（内含 SKILL.md，Claude Agent Skills 格式兼容）。与数据目录相互独立。更改后重启应用生效，启动时自动把现有技能迁移到新目录（旧目录文件保留）。" FontSize="11.5"
+                                       Foreground="{DynamicResource TextTertiary}" Margin="0,8,0,0" TextWrapping="Wrap" />
+                            <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                                <Button Content="更改目录…" Padding="14,7" Click="ChangeSkillHome_Click" Cursor="Hand"
+                                        Foreground="{DynamicResource TextPrimary}">
+                                    <Button.Template>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="{DynamicResource BgLayer1}" BorderBrush="{DynamicResource BorderL2}"
+                                                    BorderThickness="1" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                                                <ContentPresenter HorizontalAlignment="Center" />
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Button.Template>
+                                </Button>
+                                <Button x:Name="ResetSkillHomeBtn" Content="恢复默认" Padding="14,7" Margin="8,0,0,0"
+                                        Click="ResetSkillHome_Click" Cursor="Hand" Foreground="{DynamicResource TextSecondary}"
+                                        Background="Transparent" BorderThickness="0" FontSize="12.5" />
+                            </StackPanel>
+                            <TextBlock x:Name="SkillHomeStatus" FontSize="11.5" TextWrapping="Wrap" Margin="0,10,0,0"
+                                       Foreground="{DynamicResource TextTertiary}" />
+                            <TextBlock Text="技能列表" FontSize="12.5" FontWeight="SemiBold" Margin="0,20,0,6" />
+                            <TextBlock Text="聊天内容匹配技能描述时模型自动触发；也可在输入框键入 / 手动选择。开关即时生效。" FontSize="11.5"
+                                       Foreground="{DynamicResource TextTertiary}" TextWrapping="Wrap" Margin="0,0,0,8" />
+                            <TextBlock x:Name="SkillEmptyText" Text="暂无技能。点击下方“新建技能”，或把技能文件夹拷入安装目录后刷新。" FontSize="12.5"
+                                       Foreground="{DynamicResource TextTertiary}" TextWrapping="Wrap" Margin="0,8,0,8" />
+                            <ItemsControl x:Name="SkillList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{DynamicResource BgLayer1}" BorderBrush="{DynamicResource BorderL1}"
+                                                BorderThickness="1" CornerRadius="10" Padding="12,8" Margin="0,0,0,8">
+                                            <DockPanel>
+                                                <CheckBox DockPanel.Dock="Right" IsChecked="{Binding IsEnabled, Mode=OneWay}"
+                                                          IsEnabled="{Binding CanToggle}"
+                                                          Click="SkillToggle_Click" VerticalAlignment="Center"
+                                                          Content="启用" FontSize="12" Foreground="{DynamicResource TextSecondary}" />
+                                                <StackPanel Margin="0,0,10,0">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="Medium" />
+                                                        <TextBlock Text="{Binding TriggerLabel}" FontSize="11" Margin="8,0,0,0"
+                                                                   VerticalAlignment="Center" Foreground="{DynamicResource TextTertiary}" />
+                                                    </StackPanel>
+                                                    <TextBlock Text="{Binding Description}" FontSize="11.5" TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource TextSecondary}" />
+                                                    <TextBlock Text="{Binding IssuesText}" FontSize="11" TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource Warning}"
+                                                               Visibility="{Binding HasIssues, Converter={StaticResource BoolVis}}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                                <Button Content="新建技能" Padding="14,7" Click="NewSkill_Click" Cursor="Hand"
+                                        Foreground="{DynamicResource TextPrimary}">
+                                    <Button.Template>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="{DynamicResource BgLayer1}" BorderBrush="{DynamicResource BorderL2}"
+                                                    BorderThickness="1" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                                                <ContentPresenter HorizontalAlignment="Center" />
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Button.Template>
+                                </Button>
+                                <Button Content="刷新" Padding="14,7" Margin="8,0,0,0" Click="RefreshSkills_Click"
+                                        Cursor="Hand" Foreground="{DynamicResource TextSecondary}"
+                                        Background="Transparent" BorderThickness="0" FontSize="12.5" />
+                            </StackPanel>
                         </StackPanel>
                     </Grid>
                 </ScrollViewer>

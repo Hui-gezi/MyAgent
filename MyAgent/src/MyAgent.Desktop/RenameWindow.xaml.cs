@@ -1,4 +1,4 @@
-using System.Windows;
+﻿using System.Windows;
 using System.Windows.Input;
 
 namespace MyAgent.Desktop;
@@ -7,10 +7,15 @@ public partial class RenameWindow : Window
 {
     public string NewTitle { get; private set; } = "";
 
-    public RenameWindow(string currentTitle)
+    public RenameWindow(string currentTitle, string? heading = null)
     {
         InitializeComponent();
         TitleBox.Text = currentTitle;
+        if (heading is not null)
+        {
+            HeadingText.Text = heading;
+            Title = heading;
+        }
         Loaded += (_, _) => { TitleBox.Focus(); TitleBox.SelectAll(); };
     }
 

@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 
 namespace MyAgent.Core;
 
@@ -119,7 +119,8 @@ public sealed record QuestionRequest(
     string Header,
     string Question,
     string? Detail,
-    IReadOnlyList<QuestionOption> Options);
+    IReadOnlyList<QuestionOption> Options,
+    string? SessionId = null);
 
 /// <summary>Host service that resolves a question by showing UI; mirrors userQuestions.ask.</summary>
 public interface IQuestionService

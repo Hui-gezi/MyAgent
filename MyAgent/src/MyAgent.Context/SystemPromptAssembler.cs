@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using MyAgent.Core;
 
 namespace MyAgent.Context;
@@ -6,7 +6,6 @@ namespace MyAgent.Context;
 public sealed class SystemPromptAssembler : ISystemPromptAssembler
 {
     public const string Identity = "You are an AI agent powered by MyAgent.";
-    private const int MaxInstructionsBytes = 32 * 1024;
     private static readonly string[] InstructionFiles = ["AGENTS.md", "CLAUDE.md"];
 
     /// <summary>
@@ -23,7 +22,7 @@ public sealed class SystemPromptAssembler : ISystemPromptAssembler
         prompt.AppendLine("You complete software engineering tasks by reading and modifying files, running commands, and verifying results. Work autonomously until the task is done; ask the user only when genuinely blocked.");
 
         var sections = tools
-            .Where(t => t.PromptSection is not null)
+            .Where(t => t.PromptSection is not null && t.IsVisible)
             .OrderBy(t => t.PromptOrder)
             .Select(t => t.PromptSection!)
             .ToList();
@@ -55,8 +54,8 @@ public sealed class SystemPromptAssembler : ISystemPromptAssembler
                 content = File.ReadAllText(path, Encoding.UTF8);
             }
             catch (IOException) { continue; }
-            if (content.Length > MaxInstructionsBytes)
-                content = content[..MaxInstructionsBytes] + "\n[instructions truncated]";
+            // 完全不截断（对齐 Claude Code）：工作区指令全量注入。
+            // 内容住在系统提示词稳定前缀里，prompt cache 命中后成本极低。
             prompt.AppendLine();
             prompt.AppendLine($"<agent-instructions source=\"{file}\">");
             prompt.AppendLine(content.TrimEnd());

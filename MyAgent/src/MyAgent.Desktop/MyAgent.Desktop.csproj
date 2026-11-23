@@ -14,6 +14,12 @@
     <RootNamespace>MyAgent.Desktop</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <!-- .NET 9 apphost 默认打 CET（硬件影子栈）标记，部分 Win10 机器开启
+         「硬件强制堆栈保护」后启动即 fail-fast（0xc0000602，KERNELBASE.dll）。
+         关闭标记保证 exe 在这些机器上可运行；dotnet MyAgent.dll 不受影响。 -->
+    <CetCompat>false</CetCompat>
+    <!-- 发布时原生预编译（R2R），显著加快冷启动；仅对 RID 发布生效。 -->
+    <PublishReadyToRun Condition="'$(RuntimeIdentifier)' != ''">true</PublishReadyToRun>
   </PropertyGroup>
 
   <ItemGroup>

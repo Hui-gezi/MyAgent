@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using MyAgent.Core;
 
 namespace MyAgent.Plan;
@@ -54,7 +54,8 @@ public sealed class ExitPlanModeTool(PlanService plans, IQuestionService questio
             [
                 new QuestionOption(ApproveLabel, "Leave plan mode; the plan is carried out from the next step."),
                 new QuestionOption(KeepPlanningLabel, "Stay in plan mode; feedback goes back to the model."),
-            ]);
+            ],
+            SessionId: context.Session.Id);
 
         string? decision;
         try { decision = await questions.AskAsync(request, cancellationToken); }

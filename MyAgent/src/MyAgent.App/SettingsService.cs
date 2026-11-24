@@ -1,5 +1,6 @@
 ﻿using System.Text.Json;
 using System.Text.Json.Serialization;
+using MyAgent.Core;
 
 namespace MyAgent.App;
 
@@ -95,6 +96,11 @@ public sealed class HarnessSettings
     /// <summary>被禁用的技能名列表（只记禁用项，默认全启用）。启用/禁用即时生效。</summary>
     [JsonPropertyName("disabledSkills")]
     public List<string> DisabledSkills { get; set; } = [];
+
+    /// <summary>全局 MCP 服务器配置（所有会话与子代理共享）。写入期校验，
+    /// 差量对账：除 enabled 外任何字段变化只重建那一台连接。</summary>
+    [JsonPropertyName("mcpServers")]
+    public List<MyAgent.Mcp.McpServerConfig> McpServers { get; set; } = [];
 }
 
 public sealed class SettingsService
@@ -165,83 +171,108 @@ public sealed class SettingsService
         {
             var merged = JsonSerializer.SerializeToElement(Current);
             var updated = JsonSerializer.Deserialize<HarnessSettings>(merged.GetRawText())!;
-            foreach (var property in patch.EnumerateObject())
+            try
             {
-                switch (property.Name)
-                {
-                    case "provider": updated.Provider = property.Value.GetString() ?? updated.Provider; break;
-                    case "apiKey": updated.ApiKey = property.Value.GetString() ?? ""; break;
-                    case "baseUrl": updated.BaseUrl = property.Value.GetString() ?? ""; break;
-                    case "model": updated.Model = property.Value.GetString() ?? updated.Model; break;
-                    case "thinking": updated.Thinking = property.Value.GetBoolean(); break;
-                    case "contextWindow":
-                        if (property.Value.TryGetInt32(out var window) && window >= 8_192)
-                            updated.ContextWindow = window;
-                        break;
-                    case "maxOutputTokens":
-                        if (property.Value.TryGetInt32(out var outputTokens) && outputTokens >= 256)
-                            updated.MaxOutputTokens = outputTokens;
-                        break;
-                    case "effort": updated.Effort = property.Value.GetString() ?? updated.Effort; break;
-                    case "theme": updated.Theme = property.Value.GetString() ?? updated.Theme; break;
-                    case "modelCatalog":
-                        updated.ModelCatalog = property.Value.EnumerateArray()
-                            .Select(v => v.GetString() ?? "")
-                            .Where(s => s.Length > 0)
-                            .ToList();
-                        break;
-                    case "modelCatalogProvider": updated.ModelCatalogProvider = property.Value.GetString() ?? ""; break;
-                    case "permissionPreset": updated.PermissionPreset = property.Value.GetString() ?? updated.PermissionPreset; break;
-                    case "sandboxMode": updated.SandboxMode = property.Value.GetString() ?? updated.SandboxMode; break;
-                    case "performanceUsage":
-                        var mode = property.Value.GetString();
-                        if (mode is "compact" or "detailed") updated.PerformanceUsage = mode;
-                        break;
-                    case "sendKey":
-                        var sendKey = property.Value.GetString();
-                        if (sendKey is "enter" or "ctrl-enter" or "alt-enter") updated.SendKey = sendKey;
-                        break;
-                    case "dataHome":
-                        // 空串合法（回到默认锚点）；非空必须是绝对路径，相对路径拒绝写入。
-                        var dataHome = property.Value.GetString() ?? "";
-                        if (dataHome.Length == 0 || Path.IsPathFullyQualified(dataHome))
-                            updated.DataHome = dataHome.TrimEnd('\\', '/');
-                        break;
-                    case "dataHomeMigrateFrom":
-                        var migrateFrom = property.Value.GetString() ?? "";
-                        if (migrateFrom.Length == 0 || Path.IsPathFullyQualified(migrateFrom))
-                            updated.DataHomeMigrateFrom = migrateFrom.TrimEnd('\\', '/');
-                        break;
-                    case "skillHome":
-                        var skillHome = property.Value.GetString() ?? "";
-                        if (skillHome.Length == 0 || Path.IsPathFullyQualified(skillHome))
-                            updated.SkillHome = skillHome.TrimEnd('\\', '/');
-                        break;
-                    case "skillHomeMigrateFrom":
-                        var skillMigrateFrom = property.Value.GetString() ?? "";
-                        if (skillMigrateFrom.Length == 0 || Path.IsPathFullyQualified(skillMigrateFrom))
-                            updated.SkillHomeMigrateFrom = skillMigrateFrom.TrimEnd('\\', '/');
-                        break;
-                    case "disabledSkills":
-                        updated.DisabledSkills = property.Value.EnumerateArray()
-                            .Select(v => v.GetString() ?? "")
-                            .Where(s => s.Length > 0)
-                            .Distinct(StringComparer.OrdinalIgnoreCase)
-                            .ToList();
-                        break;
-                    case "sandboxWritableRoots":
-                        updated.SandboxWritableRoots = property.Value.EnumerateArray()
-                            .Select(v => v.GetString() ?? "")
-                            .Where(s => s.Length > 0)
-                            .ToList();
-                        break;
-                }
+                ApplyPatch(patch, updated);
+            }
+            catch (InvalidOperationException ex)
+            {
+                // Wrong JSON kind for a field (e.g. a string where a bool is expected): reject
+                // the whole patch instead of letting the raw CLR exception escape to the UI.
+                throw new HarnessError("settings_invalid", $"settings 字段类型不合法：{ex.Message}");
+            }
+            catch (FormatException ex)
+            {
+                throw new HarnessError("settings_invalid", $"settings 字段格式不合法：{ex.Message}");
             }
             Current = updated;
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            File.WriteAllText(_path, JsonSerializer.Serialize(updated, new JsonSerializerOptions { WriteIndented = true }));
+            // Atomic swap: a crash mid-write must never leave settings.json empty (it holds the API key).
+            AtomicFile.WriteAllText(_path, JsonSerializer.Serialize(updated, new JsonSerializerOptions { WriteIndented = true }));
         }
         Changed?.Invoke();
         return Current;
+    }
+
+    private static void ApplyPatch(JsonElement patch, HarnessSettings updated)
+    {
+        foreach (var property in patch.EnumerateObject())
+        {
+            switch (property.Name)
+            {
+                case "provider": updated.Provider = property.Value.GetString() ?? updated.Provider; break;
+                case "apiKey": updated.ApiKey = property.Value.GetString() ?? ""; break;
+                case "baseUrl": updated.BaseUrl = property.Value.GetString() ?? ""; break;
+                case "model": updated.Model = property.Value.GetString() ?? updated.Model; break;
+                case "thinking": updated.Thinking = property.Value.GetBoolean(); break;
+                case "contextWindow":
+                    if (property.Value.TryGetInt32(out var window) && window >= 8_192)
+                        updated.ContextWindow = window;
+                    break;
+                case "maxOutputTokens":
+                    if (property.Value.TryGetInt32(out var outputTokens) && outputTokens >= 256)
+                        updated.MaxOutputTokens = outputTokens;
+                    break;
+                case "effort": updated.Effort = property.Value.GetString() ?? updated.Effort; break;
+                case "theme": updated.Theme = property.Value.GetString() ?? updated.Theme; break;
+                case "modelCatalog":
+                    updated.ModelCatalog = property.Value.EnumerateArray()
+                        .Select(v => v.GetString() ?? "")
+                        .Where(s => s.Length > 0)
+                        .ToList();
+                    break;
+                case "modelCatalogProvider": updated.ModelCatalogProvider = property.Value.GetString() ?? ""; break;
+                case "permissionPreset": updated.PermissionPreset = property.Value.GetString() ?? updated.PermissionPreset; break;
+                case "sandboxMode": updated.SandboxMode = property.Value.GetString() ?? updated.SandboxMode; break;
+                case "performanceUsage":
+                    var mode = property.Value.GetString();
+                    if (mode is "compact" or "detailed") updated.PerformanceUsage = mode;
+                    break;
+                case "sendKey":
+                    var sendKey = property.Value.GetString();
+                    if (sendKey is "enter" or "ctrl-enter" or "alt-enter") updated.SendKey = sendKey;
+                    break;
+                case "dataHome":
+                    // 空串合法（回到默认锚点）；非空必须是绝对路径，相对路径拒绝写入。
+                    var dataHome = property.Value.GetString() ?? "";
+                    if (dataHome.Length == 0 || Path.IsPathFullyQualified(dataHome))
+                        updated.DataHome = dataHome.TrimEnd('\\', '/');
+                    break;
+                case "dataHomeMigrateFrom":
+                    var migrateFrom = property.Value.GetString() ?? "";
+                    if (migrateFrom.Length == 0 || Path.IsPathFullyQualified(migrateFrom))
+                        updated.DataHomeMigrateFrom = migrateFrom.TrimEnd('\\', '/');
+                    break;
+                case "skillHome":
+                    var skillHome = property.Value.GetString() ?? "";
+                    if (skillHome.Length == 0 || Path.IsPathFullyQualified(skillHome))
+                        updated.SkillHome = skillHome.TrimEnd('\\', '/');
+                    break;
+                case "skillHomeMigrateFrom":
+                    var skillMigrateFrom = property.Value.GetString() ?? "";
+                    if (skillMigrateFrom.Length == 0 || Path.IsPathFullyQualified(skillMigrateFrom))
+                        updated.SkillHomeMigrateFrom = skillMigrateFrom.TrimEnd('\\', '/');
+                    break;
+                case "disabledSkills":
+                    updated.DisabledSkills = property.Value.EnumerateArray()
+                        .Select(v => v.GetString() ?? "")
+                        .Where(s => s.Length > 0)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    break;
+                case "sandboxWritableRoots":
+                    updated.SandboxWritableRoots = property.Value.EnumerateArray()
+                        .Select(v => v.GetString() ?? "")
+                        .Where(s => s.Length > 0)
+                        .ToList();
+                    break;
+                case "mcpServers":
+                    // 写入期校验（harness mcp-manager 同款）：坏配置在写入处被拒绝，绝不落盘。
+                    var servers = JsonSerializer.Deserialize<List<MyAgent.Mcp.McpServerConfig>>(
+                        property.Value.GetRawText()) ?? [];
+                    MyAgent.Mcp.McpServerConfig.ValidateAll(servers);
+                    updated.McpServers = servers;
+                    break;
+            }
+        }
     }
 }

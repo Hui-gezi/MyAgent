@@ -15,6 +15,7 @@
             <local:JoinTextConverter x:Key="JoinText" />
             <local:MarkdownConverter x:Key="Markdown" />
             <local:NotNullToVisibilityConverter x:Key="NotNullVis" />
+            <local:ResourceBrushConverter x:Key="ResourceBrush" />
 
             <!-- 全局键盘焦点样式：替换系统默认的蓝色方块/虚线框为主题色圆角描边。
                  只在键盘导航（Tab）时出现，鼠标点击不显示，自定义模板控件同样生效。 -->

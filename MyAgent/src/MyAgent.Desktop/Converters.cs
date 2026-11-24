@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Windows;
 using System.Windows.Data;
 using System.Windows.Media;
@@ -16,6 +16,19 @@ public sealed class BoolToVisibilityConverter : IValueConverter
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
         value is Visibility.Visible;
+}
+
+/// <summary>Resolves a theme resource key (e.g. "Success"/"Danger") to its brush at bind time,
+/// so status dots follow light/dark theme switches.</summary>
+public sealed class ResourceBrushConverter : IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
+        value is string key && Application.Current.TryFindResource(key) is Brush brush
+            ? brush
+            : Brushes.Gray;
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+        throw new NotSupportedException();
 }
 
 public sealed class BoolToAngleConverter : IValueConverter

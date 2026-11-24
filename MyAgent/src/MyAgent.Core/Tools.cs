@@ -40,13 +40,19 @@ public interface ITool
 
 public sealed class ToolRegistry
 {
+    private readonly object _gate = new();
     private readonly Dictionary<string, ITool> _tools = new(StringComparer.Ordinal);
 
-    public IReadOnlyList<ITool> Tools => [.. _tools.Values];
+    // Locked: MCP hot plug/unplug mutates the registry from background threads while
+    // the agent loop reads it at each step.
+    public IReadOnlyList<ITool> Tools { get { lock (_gate) return [.. _tools.Values]; } }
 
-    public void Register(ITool tool) => _tools[tool.Name] = tool;
+    public void Register(ITool tool) { lock (_gate) _tools[tool.Name] = tool; }
 
-    public ITool? Get(string name) => _tools.GetValueOrDefault(name);
+    /// <summary>Removes a registration (MCP hot plug/unplug). Returns whether a tool was removed.</summary>
+    public bool Unregister(string name) { lock (_gate) return _tools.Remove(name); }
+
+    public ITool? Get(string name) { lock (_gate) return _tools.GetValueOrDefault(name); }
 }
 
 public static class ToolBatch

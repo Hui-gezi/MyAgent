@@ -20,6 +20,7 @@
     <ProjectReference Include="..\MyAgent.Approval\MyAgent.Approval.csproj" />
     <ProjectReference Include="..\MyAgent.Permissions\MyAgent.Permissions.csproj" />
     <ProjectReference Include="..\MyAgent.Skills\MyAgent.Skills.csproj" />
+    <ProjectReference Include="..\MyAgent.Mcp\MyAgent.Mcp.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

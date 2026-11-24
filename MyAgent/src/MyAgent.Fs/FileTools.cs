@@ -60,12 +60,14 @@ public sealed class ReadTool : ITool
 
         var offset = Math.Max(1, FsSchema.GetInt(args, "offset", 1));
         var limit = Math.Max(1, FsSchema.GetInt(args, "limit", 2000));
+        var encoding = DetectEncoding(path);
 
         var output = new StringBuilder();
         var lineNumber = 0;
         var emitted = 0;
+        var bytes = 0; // running UTF-8 size: never re-stringify the accumulated buffer per line
         var truncated = false;
-        foreach (var line in File.ReadLines(path, Encoding.UTF8))
+        foreach (var line in File.ReadLines(path, encoding))
         {
             cancellationToken.ThrowIfCancellationRequested();
             lineNumber++;
@@ -73,12 +75,14 @@ public sealed class ReadTool : ITool
             if (emitted >= limit) break;
             var text = line.Length > MaxLineLength ? line[..MaxLineLength] + "… [line truncated]" : line;
             var rendered = $"{lineNumber,6}\t{text}\n";
-            if (Encoding.UTF8.GetByteCount(output.ToString()) + Encoding.UTF8.GetByteCount(rendered) > MaxTotalBytes)
+            var size = Encoding.UTF8.GetByteCount(rendered);
+            if (bytes + size > MaxTotalBytes)
             {
                 truncated = true;
                 break;
             }
             output.Append(rendered);
+            bytes += size;
             emitted++;
         }
 
@@ -90,6 +94,71 @@ public sealed class ReadTool : ITool
         else if (lineNumber >= offset + limit && emitted == limit)
             result += $"\n[read {emitted} lines; more content may follow at offset {offset + limit}]";
         return Task.FromResult(new ToolResult(result));
+    }
+
+    /// <summary>
+    /// Picks the decoding for a text file. UTF-8 is assumed when the sample validates as UTF-8
+    /// (with a BOM, StreamReader's own BOM detection takes over for UTF-16/32); otherwise the
+    /// file is treated as legacy Chinese GBK/GB18030 — a plain UTF-8 reader turns those into
+    /// mojibake, which is the common case for older local sources on Windows.
+    /// </summary>
+    private static Encoding DetectEncoding(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            var head = new byte[4096];
+            var read = stream.Read(head, 0, head.Length);
+            var sample = head.AsSpan(0, read);
+
+            if (sample.Length >= 3 && sample[0] == 0xEF && sample[1] == 0xBB && sample[2] == 0xBF)
+                return new UTF8Encoding(false);
+            if (sample.Length >= 2 && ((sample[0] == 0xFF && sample[1] == 0xFE) || (sample[0] == 0xFE && sample[1] == 0xFF)))
+                return new UTF8Encoding(false); // UTF-16/32: StreamReader switches on the BOM itself
+
+            var strict = new UTF8Encoding(false, throwOnInvalidBytes: true);
+            // The sample can end mid-sequence: tolerate up to 3 trailing bytes.
+            for (var trim = 0; trim <= 3 && trim < sample.Length; trim++)
+            {
+                try
+                {
+                    strict.GetString(sample[..(sample.Length - trim)]);
+                    return new UTF8Encoding(false);
+                }
+                catch (DecoderFallbackException) { }
+            }
+            return LegacyChineseEncoding();
+        }
+        catch (IOException)
+        {
+            return new UTF8Encoding(false);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return new UTF8Encoding(false);
+        }
+    }
+
+    private static Encoding LegacyChineseEncoding()
+    {
+        // GB18030 is a superset of GBK/GB2312 and decodes both.
+        foreach (var codePage in new[] { 54936, 936 })
+        {
+            try
+            {
+                return Encoding.GetEncoding(codePage);
+            }
+            catch (ArgumentException) { }
+            catch (NotSupportedException) { }
+        }
+        return new UTF8Encoding(false);
+    }
+
+    static ReadTool()
+    {
+        // .NET Core needs the provider registered before any CJK code page can be resolved.
+        try { Encoding.RegisterProvider(CodePagesEncodingProvider.Instance); }
+        catch (Exception) { /* keep UTF-8 only */ }
     }
 }
 

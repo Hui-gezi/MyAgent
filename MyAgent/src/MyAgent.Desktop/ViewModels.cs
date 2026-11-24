@@ -377,6 +377,25 @@ public sealed class AgentRowVm : ViewModelBase
     public required string Description { get; init; }
 }
 
+/// <summary>One MCP server row in the right-side "MCP" tab (read-only status view;
+/// management lives in Settings → MCP).</summary>
+public sealed class McpServerRowVm : ViewModelBase
+{
+    public required string Name { get; init; }
+    public required string Transport { get; init; }
+    public required string StatusLabel { get; init; }
+    public required string StatusBrushKey { get; init; }
+    public required string Detail { get; init; }
+    public required IReadOnlyList<McpToolRowVm> Tools { get; init; }
+    public bool HasTools => Tools.Count > 0;
+}
+
+public sealed class McpToolRowVm
+{
+    public required string Name { get; init; }
+    public required string Description { get; init; }
+}
+
 /// <summary>One selectable permission preset (mirrors ui-permission-presets PresetOption).</summary>
 public sealed class PresetOptionVm
 {
@@ -737,6 +756,7 @@ public sealed class MainViewModel : ViewModelBase
     public ObservableCollection<WorkflowRowVm> Workflows { get; } = [];
     public ObservableCollection<JobRowVm> JobList { get; } = [];
     public ObservableCollection<AgentRowVm> Agents { get; } = [];
+    public ObservableCollection<McpServerRowVm> McpServers { get; } = [];
     public bool IsPlanActive { get => _isPlanActive; private set => Set(ref _isPlanActive, value); }
     private bool _isPlanActive;
     /// <summary>Effective target: a pending selection flips the logged state (harness
@@ -856,6 +876,11 @@ public sealed class MainViewModel : ViewModelBase
     /// <summary>是否有任何对话正在运行（含后台/子代理会话）。设置页据此拦截数据目录修改。</summary>
     public bool AnySessionRunning => _manager.AnySessionRunning;
 
+    /* ===== MCP ===== */
+
+    /// <summary>进程级 MCP 服务器编队（设置页管理 + 右侧页签状态视图共用）。</summary>
+    public MyAgent.Mcp.McpService Mcp => _manager.Mcp;
+
     /* ===== skills ===== */
 
     /// <summary>全部技能（含被禁用的，设置页要显示开关状态）。</summary>
@@ -920,6 +945,8 @@ public sealed class MainViewModel : ViewModelBase
         manager.SessionEventBroadcast += (sid, evt) => _dispatcher.BeginInvoke(() => OnSessionEvent(sid, evt));
         manager.SessionStreamBroadcast += (sid, chunk) => _dispatcher.BeginInvoke(() => OnSessionChunk(sid, chunk));
         manager.SessionRunningBroadcast += (sid, running) => _dispatcher.BeginInvoke(() => OnSessionRunning(sid, running));
+        // MCP fleet status is process state: refresh the tab whenever any server changes.
+        manager.Mcp.Changed += () => _dispatcher.BeginInvoke(RefreshMcpServers);
 
         // Plan review / approval requests raised by exit_plan_mode — 按会话隔离。
         manager.Questions.QuestionRaised += (id, req) => _dispatcher.BeginInvoke(() =>
@@ -954,7 +981,46 @@ public sealed class MainViewModel : ViewModelBase
         RefreshSessions();
         RefreshCatalog();
         UpdateProviderMeta();
+        RefreshMcpServers();
         ComposerStats.SetDetailed(settings.Current.PerformanceUsage != "compact");
+    }
+
+    /// <summary>右侧「MCP」页签：全服务器状态 + 工具清单（只读视图，管理在设置页）。</summary>
+    public void RefreshMcpServers()
+    {
+        McpServers.Clear();
+        foreach (var config in _settings.Current.McpServers)
+        {
+            var connection = _manager.Mcp.Get(config.Name);
+            var status = connection?.Status ?? "disabled";
+            var (label, brushKey) = status switch
+            {
+                "ready" => ("已连接", "Success"),
+                "connecting" => ("连接中", "Warning"),
+                "failed" => (connection?.Exhausted == true ? "失败（可手动重连）" : "失败（重连中）", "Danger"),
+                _ => ("已停用", "TextTertiary"),
+            };
+            var detail = status switch
+            {
+                "ready" => $"{connection!.Tools.Count} 个工具" + (connection.SupportsResources ? " · 支持资源" : ""),
+                "failed" => connection?.Error ?? "",
+                _ => config.Transport == "http" ? config.Url : config.Command,
+            };
+            McpServers.Add(new McpServerRowVm
+            {
+                Name = config.Name,
+                Transport = config.Transport,
+                StatusLabel = label,
+                StatusBrushKey = brushKey,
+                Detail = detail,
+                Tools = (connection?.Tools ?? [])
+                    .Select(t => new McpToolRowVm
+                    {
+                        Name = MyAgent.Mcp.McpNaming.PublicName(config.Name, t.RawName),
+                        Description = t.Description,
+                    }).ToList(),
+            });
+        }
     }
 
     /// <summary>Re-fold the composer statistics dock from the current session's durable log.</summary>

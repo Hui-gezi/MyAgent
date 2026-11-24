@@ -18,6 +18,7 @@ using MyAgent.Approval;
 using MyAgent.Permissions;
 using MyAgent.Sandbox;
 using MyAgent.Skills;
+using MyAgent.Mcp;
 
 namespace MyAgent.App;
 
@@ -67,6 +68,8 @@ public sealed class LiveSession
     public required Core.Session Session { get; init; }
     public required Agent Agent { get; init; }
     public required AgentOptions Options { get; init; }
+    /// <summary>The session's tool registry (MCP hot plug/unplug mutates it between steps).</summary>
+    public required ToolRegistry Tools { get; init; }
     public BasicCompactor? Compactor { get; set; }
 }
 
@@ -104,6 +107,10 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
     public SkillCatalog Skills { get; }
     public SkillActivationService SkillActivations { get; } = new();
     public string SkillHome { get; }
+
+    // MCP: process-wide fleet of external tool servers (settings-driven, shared by all sessions).
+    public McpService Mcp { get; } = new();
+    private string _mcpSignature = "";
 
     /// <summary>技能目录解析：MYAGENT_SKILLS（测试隔离，无条件生效）
     /// > settings.skillHome > 默认锚点 ~/.myagent/skills（与数据目录完全分离）。</summary>
@@ -151,8 +158,16 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
             if (Plans.IsActive(session)) sections.Add(Plans.PolicySection);
             var catalog = RenderSkillCatalog();
             if (catalog.Length > 0) sections.Add(catalog);
+            var mcpSection = Mcp.RenderPromptSection();
+            if (mcpSection.Length > 0) sections.Add(mcpSection);
             return sections;
         };
+
+        // MCP: connect the configured fleet in the background (never blocks startup) and
+        // hot-swap tool registrations on every live session when the fleet changes.
+        Mcp.Changed += OnMcpChanged;
+        _mcpSignature = McpSignature(settings.Current.McpServers);
+        _ = Mcp.ReloadAsync(settings.Current.McpServers);
         ExitPlanTool.PlanSubmitted += (sid, plan) =>
             SessionEventBroadcast?.Invoke(sid, FeatureEvent(SessionEventTypes.PlanSubmitted, new { plan }));
 
@@ -299,9 +314,11 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         tools.Register(new WaitAgentTool(Subagents, id => _live.TryGetValue(id, out var l) ? l.Agent : null));
         // skills（全局指令包；目录注入走 DynamicSections，正文经 skill 工具按需加载）
         tools.Register(new SkillTool(Skills, SkillActivations, IsSkillDisabled));
+        // MCP：当前已发现的外部工具 + 三个共享资源工具（子代理同样继承）。
+        RegisterMcpTools(tools);
 
         var agent = new Agent(session, _provider, tools, _promptAssembler, options);
-        var live = new LiveSession { Session = session, Agent = agent, Options = options };
+        var live = new LiveSession { Session = session, Agent = agent, Options = options, Tools = tools };
         AttachCompactor(live, settings);
 
         agent.PreStepAsync = (s, ct) =>
@@ -358,6 +375,37 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         Data = System.Text.Json.JsonSerializer.SerializeToElement(data, Core.Session.JsonOptions),
     };
 
+    /// <summary>Registers the current MCP tool generation + shared resource tools into a registry.
+    /// Name collisions with built-in tools are rejected whole-server (never a partial set).</summary>
+    private void RegisterMcpTools(ToolRegistry registry)
+    {
+        foreach (var tool in Mcp.CreateResourceTools())
+            registry.Register(tool);
+        foreach (var tool in Mcp.CreateToolAdapters(name => registry.Get(name) is { } existing && existing is not McpToolAdapter))
+            registry.Register(tool);
+    }
+
+    /// <summary>Hot-swap MCP registrations on every live session (the agent loop reads the
+    /// registry at each step, so changes take effect on the next step naturally).</summary>
+    private void OnMcpChanged()
+    {
+        foreach (var live in _live.Values)
+        {
+            var registry = live.Tools;
+            foreach (var tool in registry.Tools.OfType<McpToolAdapter>().ToList())
+                registry.Unregister(tool.Name);
+            foreach (var tool in Mcp.CreateToolAdapters(name => registry.Get(name) is { } existing && existing is not McpToolAdapter))
+                registry.Register(tool);
+        }
+        // UI refresh: status is process state, broadcast as a non-durable feature event.
+        var snapshot = Mcp.Snapshot();
+        foreach (var id in _live.Keys)
+            SessionEventBroadcast?.Invoke(id, FeatureEvent("mcp/status", snapshot));
+    }
+
+    private static string McpSignature(IReadOnlyList<McpServerConfig> configs) =>
+        System.Text.Json.JsonSerializer.Serialize(configs.Select(c => new { c.Name, c.Enabled, identity = c.IdentityJson() }));
+
     public bool IsSkillDisabled(string name) =>
         Settings.Current.DisabledSkills.Contains(name, StringComparer.OrdinalIgnoreCase);
 
@@ -395,11 +443,29 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         // The default preset applies to FUTURE sessions; live sessions keep their durable knobs.
         if (!string.IsNullOrEmpty(settings.PermissionPreset))
             Permissions.DefaultPreset = settings.PermissionPreset;
+        // MCP fleet reconciliation: only when the mcpServers list actually changed
+        // (whole-entry identity; unchanged siblings keep their connections).
+        var signature = McpSignature(settings.McpServers);
+        if (signature != _mcpSignature)
+        {
+            _mcpSignature = signature;
+            _ = Mcp.ReloadAsync(settings.McpServers);
+        }
     }
 
     public void Dispose()
     {
         Settings.Changed -= OnSettingsChanged;
+        Mcp.Changed -= OnMcpChanged;
+        // Dispose the fleet on a pool thread. Disposing inline from the UI thread deadlocks:
+        // every `await` inside McpConnection.DisposeAsync resumes on the captured context, which
+        // is the very thread blocked in Wait() — exit stalled for the full 10s timeout and the
+        // child MCP processes were left orphaned.
+        try
+        {
+            Task.Run(async () => await Mcp.DisposeAsync()).Wait(TimeSpan.FromSeconds(10));
+        }
+        catch (AggregateException) { /* shutdown: a failing server must not block exit */ }
         ScheduleRunner.Dispose();
         // Revoke the revocable temp grants and delete private temp trees; standing
         // workspace ACEs stay by design (the cross-session reuse cache).

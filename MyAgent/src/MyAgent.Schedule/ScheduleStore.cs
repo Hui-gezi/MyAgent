@@ -123,7 +123,8 @@ public sealed class ScheduleStore
         lock (_gate)
         {
             var text = JsonSerializer.Serialize(_records, Json);
-            File.WriteAllText(_path, text);
+            // Atomic swap: an interrupted write must not wipe the reminder list.
+            Core.AtomicFile.WriteAllText(_path, text);
         }
     }
 }

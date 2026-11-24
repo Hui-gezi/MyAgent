@@ -1665,6 +1665,61 @@
                         </ItemsControl>
                     </Grid>
                 </TabItem>
+                <!-- MCP servers: read-only status view; management lives in Settings → MCP -->
+                <TabItem Header="MCP">
+                    <Grid>
+                        <TextBlock Text="尚未配置 MCP 服务器。打开 设置 → MCP 添加或导入。" FontSize="12"
+                                   Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="12">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding McpServers.Count}" Value="0">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                            <ItemsControl ItemsSource="{Binding McpServers}" Margin="8">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{DynamicResource BgLayer2}" CornerRadius="8" Padding="10" Margin="0,0,0,6">
+                                            <StackPanel>
+                                                <DockPanel>
+                                                    <TextBlock Text="{Binding StatusLabel}" FontSize="10.5" DockPanel.Dock="Right"
+                                                               Foreground="{Binding StatusBrushKey, Converter={StaticResource ResourceBrush}}" />
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="{Binding Name}" FontSize="12.5" Foreground="{DynamicResource TextPrimary}" />
+                                                        <TextBlock Text="{Binding Transport}" FontSize="10.5" Margin="6,0,0,0"
+                                                                   VerticalAlignment="Center" Foreground="{DynamicResource TextTertiary}" />
+                                                    </StackPanel>
+                                                </DockPanel>
+                                                <TextBlock Text="{Binding Detail}" FontSize="10.5" TextWrapping="Wrap"
+                                                           Foreground="{DynamicResource TextSecondary}" Margin="0,2,0,0" />
+                                                <ItemsControl ItemsSource="{Binding Tools}" Margin="0,6,0,0"
+                                                              Visibility="{Binding HasTools, Converter={StaticResource BoolVis}}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <StackPanel Margin="0,0,0,4">
+                                                                <TextBlock Text="{Binding Name}" FontSize="11"
+                                                                           FontFamily="{StaticResource MonoFont}"
+                                                                           Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock Text="{Binding Description}" FontSize="10" TextWrapping="Wrap"
+                                                                           Foreground="{DynamicResource TextTertiary}" MaxHeight="30" TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </Grid>
+                </TabItem>
             </TabControl>
         </Border>
 

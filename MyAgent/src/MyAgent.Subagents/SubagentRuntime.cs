@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
 
@@ -192,36 +193,43 @@ public sealed class SubagentRuntime
         });
 
         childAgent.Followup(prompt, "user");
-        WatchAsync(activation, delivery);
+        // Baseline BEFORE the turn: a forked/seeded child already carries the parent's
+        // turn/end events, so "does the log contain a turn/end" would be true immediately and
+        // the watcher would report the inherited transcript as this run's result.
+        var baselineTurnEnds = childSession.Events.Count(e => e.Type == SessionEventTypes.TurnEnd);
+        WatchAsync(activation, delivery, baselineTurnEnds);
         return activation;
     }
 
-    private void WatchAsync(SubagentActivation act, string delivery)
+    private static readonly TimeSpan FirstTurnTimeout = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    /// Waits for the child's first settled turn event-driven (no polling), then drains the tree
+    /// (a goal continuation or steer may queue another turn immediately) and reports the child's
+    /// REAL stop reason: a cancelled/failing/timed-out child must never look "completed" to its
+    /// parent, which would otherwise keep working on a result that does not exist.
+    /// </summary>
+    private void WatchAsync(SubagentActivation act, string delivery, int baselineTurnEnds)
     {
         _ = Task.Run(async () =>
         {
+            var stopReason = "completed";
             try
             {
-                // Wait until a turn-end is recorded (the driver starts asynchronously, so
-                // IsRunning may still be false right after Followup).
-                var deadline = DateTime.UtcNow.AddMinutes(10);
-                while (!act.Agent.Session.Events.Any(e => e.Type == SessionEventTypes.TurnEnd)
-                       && DateTime.UtcNow < deadline)
-                    await Task.Delay(30);
-                await act.Agent.WhenIdleAsync();
-                var lastAssistant = act.Agent.Session.Events
-                    .LastOrDefault(e => e.Type == SessionEventTypes.AssistantMessage);
-                var output = "";
-                if (lastAssistant is not null && lastAssistant.Data.TryGetProperty("blocks", out var blocks))
+                try
                 {
-                    foreach (var block in blocks.EnumerateArray())
-                    {
-                        if (block.TryGetProperty("type", out var t) && t.GetString() == "text" &&
-                            block.TryGetProperty("text", out var tx))
-                            output += tx.GetString() ?? "";
-                    }
+                    await WaitForNewTurnEndAsync(act.Agent.Session, baselineTurnEnds, FirstTurnTimeout);
+                    await act.Agent.WhenIdleAsync();
                 }
-                var result = new SubagentResult(act.ChildId, act.Name, "completed", output.Trim());
+                catch (TimeoutException)
+                {
+                    stopReason = "timeout";
+                }
+
+                var events = act.Agent.Session.Events;
+                if (stopReason == "completed") stopReason = StopReasonOf(events);
+                var result = new SubagentResult(act.ChildId, act.Name, stopReason, LastAssistantText(events));
+
                 act.Closing = true;
                 act.RootSession.Append(SessionEventTypes.SubagentEnd, new
                 {
@@ -246,6 +254,62 @@ public sealed class SubagentRuntime
                 _reservedNames.TryRemove(act.Name, out _);
             }
         });
+    }
+
+    /// <summary>Completes once the session records a turn/end NEWER than the baseline, or throws
+    /// TimeoutException. Subscribes instead of polling: the previous 30ms loop copied the whole
+    /// event list ~33 times per second for the entire life of every subagent.</summary>
+    private static async Task WaitForNewTurnEndAsync(Session session, int baseline, TimeSpan timeout)
+    {
+        static int CountTurnEnds(Session s) => s.Events.Count(e => e.Type == SessionEventTypes.TurnEnd);
+        if (CountTurnEnds(session) > baseline) return;
+
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnAppended(SessionEvent evt)
+        {
+            // Only a freshly appended turn/end counts — inherited history never fires here.
+            if (evt.Type == SessionEventTypes.TurnEnd) settled.TrySetResult();
+        }
+        session.EventAppended += OnAppended;
+        try
+        {
+            // A turn may have settled between the check above and the subscription.
+            if (CountTurnEnds(session) > baseline) return;
+            await settled.Task.WaitAsync(timeout);
+        }
+        finally
+        {
+            session.EventAppended -= OnAppended;
+        }
+    }
+
+    /// <summary>Maps the child's last turn/end stopReason onto the subagent vocabulary.</summary>
+    private static string StopReasonOf(IReadOnlyList<SessionEvent> events)
+    {
+        var end = events.LastOrDefault(e => e.Type == SessionEventTypes.TurnEnd);
+        if (end is null || !end.Data.TryGetProperty("stopReason", out var reason)) return "completed";
+        return reason.GetString() switch
+        {
+            "cancelled" => "cancelled",
+            "error" => "error",
+            "interrupted" => "interrupted",
+            "max-tokens" => "max-tokens",
+            _ => "completed", // "stop" / "tool-calls" / "end-turn": a normal finish
+        };
+    }
+
+    private static string LastAssistantText(IReadOnlyList<SessionEvent> events)
+    {
+        var last = events.LastOrDefault(e => e.Type == SessionEventTypes.AssistantMessage);
+        if (last is null || !last.Data.TryGetProperty("blocks", out var blocks)) return "";
+        var text = new StringBuilder();
+        foreach (var block in blocks.EnumerateArray())
+        {
+            if (block.TryGetProperty("type", out var type) && type.GetString() == "text" &&
+                block.TryGetProperty("text", out var content))
+                text.Append(content.GetString());
+        }
+        return text.ToString().Trim();
     }
 
     public void SendMessage(Session sender, string target, string content)

@@ -11,6 +11,10 @@ public partial class SettingsWindow : Window
     {
         InitializeComponent();
         _vm = vm;
+        // MCP 状态是后台异步演进的（connecting→ready/failed）：订阅编队变化事件，
+        // 列表随状态自动刷新，而不是只在点击操作时快照一次（否则"连接中"会一直挂着）。
+        _vm.Mcp.Changed += OnMcpFleetChanged;
+        Closed += (_, _) => _vm.Mcp.Changed -= OnMcpFleetChanged;
         var settings = vm.Settings;
 
         foreach (ComboBoxItem item in ProviderBox.Items)
@@ -212,6 +216,13 @@ public partial class SettingsWindow : Window
         RefreshSkillList();
     }
 
+    private void NavMcp_Click(object sender, RoutedEventArgs e)
+    {
+        ShowPanel(McpPanel);
+        SelectNav(NavMcp);
+        RefreshMcpList();
+    }
+
     private void ShowPanel(FrameworkElement visible)
     {
         ModelPanel.Visibility = ReferenceEquals(visible, ModelPanel) ? Visibility.Visible : Visibility.Collapsed;
@@ -220,6 +231,7 @@ public partial class SettingsWindow : Window
         DataPanel.Visibility = ReferenceEquals(visible, DataPanel) ? Visibility.Visible : Visibility.Collapsed;
         ArchivePanel.Visibility = ReferenceEquals(visible, ArchivePanel) ? Visibility.Visible : Visibility.Collapsed;
         SkillsPanel.Visibility = ReferenceEquals(visible, SkillsPanel) ? Visibility.Visible : Visibility.Collapsed;
+        McpPanel.Visibility = ReferenceEquals(visible, McpPanel) ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>切换左侧导航选中态：选中项 Tag="selected"，模板触发器据此更新背景与前景色。</summary>
@@ -231,6 +243,7 @@ public partial class SettingsWindow : Window
         NavData.Tag = ReferenceEquals(selected, NavData) ? "selected" : null;
         NavArchive.Tag = ReferenceEquals(selected, NavArchive) ? "selected" : null;
         NavSkills.Tag = ReferenceEquals(selected, NavSkills) ? "selected" : null;
+        NavMcp.Tag = ReferenceEquals(selected, NavMcp) ? "selected" : null;
     }
 
     /* ===== 技能页：安装目录（独立于数据目录）+ 技能列表 ===== */
@@ -636,5 +649,403 @@ public partial class SettingsWindow : Window
     {
         DialogResult = false;
         Close();
+    }
+
+    /* ===== MCP 页：服务器列表 + 添加/编辑表单 + JSON 导入 + 测试连接 ===== */
+
+    private sealed record McpRowVm(
+        string Name, string TransportLabel, bool IsEnabled,
+        string StatusText, System.Windows.Media.Brush StatusBrush,
+        bool HasError, string ErrorText, bool CanRestart);
+
+    private string? _mcpEditingName; // null = 新增；非 null = 编辑该条目
+
+    private System.Windows.Media.Brush McpBrush(string key) =>
+        (System.Windows.Media.Brush)FindResource(key);
+
+    private void RefreshMcpList()
+    {
+        var configs = _vm.Settings.McpServers;
+        McpEmptyText.Visibility = configs.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        var rows = new List<McpRowVm>();
+        foreach (var config in configs)
+        {
+            var connection = _vm.Mcp.Get(config.Name);
+            var status = connection?.Status ?? "disabled";
+            var (statusText, brushKey) = status switch
+            {
+                "ready" => ($"已连接 · {connection!.Tools.Count} 个工具" +
+                            (connection.SupportsResources ? " · 支持资源" : ""), "Success"),
+                "connecting" => ("连接中…", "Warning"),
+                "failed" => (connection?.Exhausted == true ? "连接失败（重连预算耗尽，可手动重连）" : "连接失败，自动重连中", "Danger"),
+                _ => ("已停用", "TextTertiary"),
+            };
+            var error = connection?.Error;
+            rows.Add(new McpRowVm(
+                config.Name,
+                config.Transport == "http" ? "http" : "stdio",
+                config.Enabled,
+                statusText,
+                McpBrush(brushKey),
+                !string.IsNullOrEmpty(error),
+                error ?? "",
+                config.Enabled && status == "failed"));
+        }
+        McpList.ItemsSource = rows;
+    }
+
+    private void OnMcpFleetChanged() =>
+        Dispatcher.BeginInvoke(() => { if (IsLoaded) RefreshMcpList(); });
+
+    private void McpRefresh_Click(object sender, RoutedEventArgs e) => RefreshMcpList();
+
+    private void McpToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not CheckBox { DataContext: McpRowVm row } box) return;
+        // B3 fix: deep-copy before mutating — a shallow ToList() shares entry objects with
+        // the live settings, so a failed validation would leave memory/disk inconsistent.
+        var configs = _vm.Settings.McpServers.Select(CloneMcpConfig).ToList();
+        var entry = configs.FirstOrDefault(c => c.Name == row.Name);
+        if (entry is null) return;
+        entry.Enabled = box.IsChecked == true;
+        try
+        {
+            _vm.UpdateSettings(new { mcpServers = configs });
+        }
+        catch (MyAgent.Core.HarnessError ex)
+        {
+            ConfirmWindow.Ask(this, "切换失败", ex.Message, "知道了", confirmOnly: true);
+        }
+        RefreshMcpList();
+    }
+
+    private static MyAgent.Mcp.McpServerConfig CloneMcpConfig(MyAgent.Mcp.McpServerConfig c) => new()
+    {
+        Name = c.Name,
+        Enabled = c.Enabled,
+        Transport = c.Transport,
+        Command = c.Command,
+        Args = [.. c.Args],
+        Env = new Dictionary<string, string>(c.Env),
+        Cwd = c.Cwd,
+        Url = c.Url,
+        Headers = new Dictionary<string, string>(c.Headers),
+        TimeoutSeconds = c.TimeoutSeconds,
+    };
+
+    private void McpAdd_Click(object sender, RoutedEventArgs e)
+    {
+        _mcpEditingName = null;
+        McpEditorTitle.Text = "添加服务器";
+        McpNameBox.Text = "";
+        McpNameBox.IsEnabled = true;
+        McpTransportBox.SelectedIndex = 0;
+        McpCommandBox.Text = "";
+        McpArgsBox.Text = "";
+        McpEnvBox.Text = "";
+        McpCwdBox.Text = "";
+        McpUrlBox.Text = "";
+        McpHeadersBox.Text = "";
+        McpTimeoutBox.Text = "60";
+        McpEditorError.Visibility = Visibility.Collapsed;
+        McpImportPanel.Visibility = Visibility.Collapsed;
+        McpEditorPanel.Visibility = Visibility.Visible;
+    }
+
+    private void McpEdit_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: McpRowVm row }) return;
+        var config = _vm.Settings.McpServers.FirstOrDefault(c => c.Name == row.Name);
+        if (config is null) return;
+        _mcpEditingName = config.Name;
+        McpEditorTitle.Text = $"编辑服务器：{config.Name}";
+        McpNameBox.Text = config.Name;
+        McpNameBox.IsEnabled = false; // 名称即身份：改名 = 删旧建新，避免历史工具名漂移
+        McpTransportBox.SelectedIndex = config.Transport == "http" ? 1 : 0;
+        McpCommandBox.Text = config.Command;
+        McpArgsBox.Text = string.Join(Environment.NewLine, config.Args);
+        McpEnvBox.Text = string.Join(Environment.NewLine, config.Env.Select(p => $"{p.Key}={p.Value}"));
+        McpCwdBox.Text = config.Cwd;
+        McpUrlBox.Text = config.Url;
+        McpHeadersBox.Text = string.Join(Environment.NewLine, config.Headers.Select(p => $"{p.Key}: {p.Value}"));
+        McpTimeoutBox.Text = config.TimeoutSeconds.ToString();
+        McpEditorError.Visibility = Visibility.Collapsed;
+        McpImportPanel.Visibility = Visibility.Collapsed;
+        McpEditorPanel.Visibility = Visibility.Visible;
+    }
+
+    private void McpTransport_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (McpStdioFields is null || McpHttpFields is null) return;
+        var isHttp = (McpTransportBox.SelectedItem as ComboBoxItem)?.Tag as string == "http";
+        McpStdioFields.Visibility = isHttp ? Visibility.Collapsed : Visibility.Visible;
+        McpHttpFields.Visibility = isHttp ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void McpCancelEdit_Click(object sender, RoutedEventArgs e)
+    {
+        McpEditorPanel.Visibility = Visibility.Collapsed;
+        _mcpEditingName = null;
+    }
+
+    private void McpSaveEntry_Click(object sender, RoutedEventArgs e)
+    {
+        var isHttp = (McpTransportBox.SelectedItem as ComboBoxItem)?.Tag as string == "http";
+        var config = new MyAgent.Mcp.McpServerConfig
+        {
+            Name = McpNameBox.Text.Trim(),
+            Transport = isHttp ? "http" : "stdio",
+            Enabled = _mcpEditingName is null
+                || _vm.Settings.McpServers.FirstOrDefault(c => c.Name == _mcpEditingName)?.Enabled != false,
+            Command = isHttp ? "" : McpCommandBox.Text.Trim(),
+            Args = isHttp ? [] : SplitLines(McpArgsBox.Text),
+            Env = isHttp ? new() : ParseKeyValue(McpEnvBox.Text, '='),
+            Cwd = isHttp ? "" : McpCwdBox.Text.Trim(),
+            Url = isHttp ? McpUrlBox.Text.Trim() : "",
+            Headers = isHttp ? ParseKeyValue(McpHeadersBox.Text, ':') : new(),
+            TimeoutSeconds = int.TryParse(McpTimeoutBox.Text.Trim(), out var seconds) ? seconds : 60,
+        };
+        if (config.Validate() is { } error)
+        {
+            McpEditorError.Text = error;
+            McpEditorError.Visibility = Visibility.Visible;
+            return;
+        }
+        var configs = _vm.Settings.McpServers.Where(c => c.Name != _mcpEditingName && c.Name != config.Name).ToList();
+        configs.Add(config);
+        try
+        {
+            _vm.UpdateSettings(new { mcpServers = configs });
+        }
+        catch (MyAgent.Core.HarnessError ex)
+        {
+            McpEditorError.Text = ex.Message;
+            McpEditorError.Visibility = Visibility.Visible;
+            return;
+        }
+        McpEditorPanel.Visibility = Visibility.Collapsed;
+        _mcpEditingName = null;
+        RefreshMcpList();
+    }
+
+    private void McpDelete_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: McpRowVm row }) return;
+        if (!ConfirmWindow.Ask(this, "删除 MCP 服务器",
+                $"删除服务器「{row.Name}」？其工具将从所有会话移除，配置不可恢复。", "删除", danger: true))
+            return;
+        var configs = _vm.Settings.McpServers.Where(c => c.Name != row.Name).ToList();
+        _vm.UpdateSettings(new { mcpServers = configs });
+        RefreshMcpList();
+    }
+
+    private async void McpRestart_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: McpRowVm row }) return;
+        try
+        {
+            await _vm.Mcp.RestartAsync(row.Name);
+        }
+        catch (Exception ex)
+        {
+            // async void: an escaping exception reaches only the global crash dialog.
+            ConfirmWindow.Ask(this, "重连失败", ex.Message, "知道了", confirmOnly: true);
+        }
+        RefreshMcpList();
+    }
+
+    private async void McpProbe_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: McpRowVm row } button) return;
+        var config = _vm.Settings.McpServers.FirstOrDefault(c => c.Name == row.Name);
+        if (config is null) return;
+        button.IsEnabled = false;
+        try
+        {
+            var result = await MyAgent.Mcp.McpService.ProbeAsync(config);
+            var message = result.Ok
+                ? $"连接成功。\n服务器：{result.ServerTitle}\n工具（{result.ToolNames.Count}）：\n{string.Join("\n", result.ToolNames.Take(30))}" +
+                  (result.ToolNames.Count > 30 ? $"\n…共 {result.ToolNames.Count} 个" : "")
+                : $"连接失败：{result.Error}";
+            ConfirmWindow.Ask(this, $"测试连接：{row.Name}", message, "知道了", confirmOnly: true);
+        }
+        catch (Exception ex)
+        {
+            ConfirmWindow.Ask(this, $"测试连接：{row.Name}", $"探测异常：{ex.Message}", "知道了", confirmOnly: true);
+        }
+        finally
+        {
+            button.IsEnabled = true;
+        }
+    }
+
+    private void McpImport_Click(object sender, RoutedEventArgs e)
+    {
+        McpImportBox.Text = "";
+        McpImportError.Visibility = Visibility.Collapsed;
+        McpEditorPanel.Visibility = Visibility.Collapsed;
+        McpExportPanel.Visibility = Visibility.Collapsed;
+        McpImportPanel.Visibility = Visibility.Visible;
+    }
+
+    /* ---- JSON 导出：社区通用 {"mcpServers":{name:{…}}} 格式，与导入完全对称 ---- */
+
+    private void McpExport_Click(object sender, RoutedEventArgs e)
+    {
+        McpEditorPanel.Visibility = Visibility.Collapsed;
+        McpImportPanel.Visibility = Visibility.Collapsed;
+        RenderMcpExport();
+        McpExportPanel.Visibility = Visibility.Visible;
+    }
+
+    private void McpExportOption_Changed(object sender, RoutedEventArgs e)
+    {
+        // XAML 初始化时 Checked 事件先于面板字段就绪，防 null。
+        if (McpExportBox is not null && McpExportPanel.Visibility == Visibility.Visible)
+            RenderMcpExport();
+    }
+
+    private void RenderMcpExport()
+    {
+        var includeKeys = McpExportKeysBox.IsChecked == true;
+        var enabledOnly = McpExportEnabledOnlyBox.IsChecked == true;
+        var servers = _vm.Settings.McpServers
+            .Where(c => !enabledOnly || c.Enabled)
+            .ToDictionary(
+                c => c.Name,
+                c => BuildExportEntry(c, includeKeys),
+                StringComparer.Ordinal);
+        var payload = new Dictionary<string, object> { ["mcpServers"] = servers };
+        McpExportBox.Text = System.Text.Json.JsonSerializer.Serialize(payload,
+            new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+    }
+
+    /// <summary>Community shape: stdio → command/args/env/cwd; http → type/url/headers.
+    /// Keys masked as "***" when the user opts out (share-safe export).</summary>
+    private static object BuildExportEntry(MyAgent.Mcp.McpServerConfig config, bool includeKeys)
+    {
+        string Mask(string value) => includeKeys ? value : "***";
+        if (config.Transport == "http")
+        {
+            var entry = new Dictionary<string, object>
+            {
+                ["type"] = "http",
+                ["url"] = config.Url,
+            };
+            if (config.Headers.Count > 0)
+                entry["headers"] = config.Headers.ToDictionary(p => p.Key, p => Mask(p.Value));
+            if (!config.Enabled) entry["enabled"] = false;
+            if (config.TimeoutSeconds != 60) entry["timeoutSeconds"] = config.TimeoutSeconds;
+            return entry;
+        }
+        else
+        {
+            var entry = new Dictionary<string, object>
+            {
+                ["command"] = config.Command,
+            };
+            if (config.Args.Count > 0) entry["args"] = config.Args;
+            if (config.Env.Count > 0)
+                entry["env"] = config.Env.ToDictionary(p => p.Key, p => Mask(p.Value));
+            if (config.Cwd.Length > 0) entry["cwd"] = config.Cwd;
+            if (!config.Enabled) entry["enabled"] = false;
+            if (config.TimeoutSeconds != 60) entry["timeoutSeconds"] = config.TimeoutSeconds;
+            return entry;
+        }
+    }
+
+    private void McpExportCopy_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Clipboard.SetText(McpExportBox.Text);
+            _vm.Toast("MCP 配置已复制到剪贴板", false);
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            // 剪贴板被其他进程占用：提示手动复制，不崩窗口。
+            _vm.Toast("剪贴板被占用，请在文本框中手动全选复制", true);
+        }
+    }
+
+    private void McpExportSave_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "导出 MCP 配置",
+            FileName = "mcp-servers.json",
+            Filter = "JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
+            DefaultExt = ".json",
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            System.IO.File.WriteAllText(dialog.FileName, McpExportBox.Text);
+            _vm.Toast($"已导出到 {dialog.FileName}", false);
+        }
+        catch (Exception ex)
+        {
+            _vm.Toast($"导出失败：{ex.Message}", true);
+        }
+    }
+
+    private void McpExportClose_Click(object sender, RoutedEventArgs e)
+    {
+        McpExportPanel.Visibility = Visibility.Collapsed;
+        McpExportBox.Text = ""; // 密钥明文不留在已关闭面板的内存控件里
+    }
+
+    private void McpImportCancel_Click(object sender, RoutedEventArgs e) =>
+        McpImportPanel.Visibility = Visibility.Collapsed;
+
+    private void McpImportConfirm_Click(object sender, RoutedEventArgs e)
+    {
+        List<MyAgent.Mcp.McpServerConfig> imported;
+        try
+        {
+            imported = MyAgent.Mcp.McpServerConfig.ParseImport(McpImportBox.Text);
+        }
+        catch (MyAgent.Core.HarnessError ex)
+        {
+            McpImportError.Text = ex.Message;
+            McpImportError.Visibility = Visibility.Visible;
+            return;
+        }
+        if (imported.Count == 0)
+        {
+            McpImportError.Text = "未解析到任何服务器条目。";
+            McpImportError.Visibility = Visibility.Visible;
+            return;
+        }
+        var existing = _vm.Settings.McpServers;
+        var conflicts = imported.Where(i => existing.Any(c => c.Name == i.Name)).Select(i => i.Name).ToList();
+        var summary = $"解析到 {imported.Count} 台服务器：\n{string.Join("\n", imported.Select(i => $"- {i.Name}（{i.Transport}）"))}";
+        if (conflicts.Count > 0)
+            summary += $"\n\n同名条目将被覆盖：{string.Join(", ", conflicts)}";
+        if (!ConfirmWindow.Ask(this, "导入 MCP 服务器", summary, "导入"))
+            return;
+        var configs = existing.Where(c => imported.All(i => i.Name != c.Name)).ToList();
+        configs.AddRange(imported);
+        _vm.UpdateSettings(new { mcpServers = configs });
+        McpImportPanel.Visibility = Visibility.Collapsed;
+        RefreshMcpList();
+    }
+
+    private static List<string> SplitLines(string text) =>
+        text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(l => l.TrimEnd('\r')).Where(l => l.Length > 0).ToList();
+
+    private static Dictionary<string, string> ParseKeyValue(string text, char separator)
+    {
+        var result = new Dictionary<string, string>();
+        foreach (var line in SplitLines(text))
+        {
+            var index = line.IndexOf(separator);
+            if (index <= 0) continue;
+            var key = line[..index].Trim();
+            var value = line[(index + 1)..].Trim();
+            if (key.Length > 0) result[key] = value;
+        }
+        return result;
     }
 }

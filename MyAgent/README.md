@@ -55,6 +55,7 @@ MyAgent 参照 [deepseek-harness](https://github.com/deepseek-ai) 的核心设�
 | **权限 Permission** | 权限预设选择器（UI）/ `/permission` 语义 | `workspace-write`（工作区可写+需审批）与 `danger-full-access`（完全访问+免审批）两档预设；预设=沙箱模式+审批策略的组合，切换写入持久事件，会话各自独立、重启还原。 |
 | **审批 Approval** | `approval/asked` + `approval/decided` 审计对 | ask/never 两档策略：ask 弹面板等用户决定（仅本次允许/拒绝），never 确定性自动拒绝；无应答者/异常/取消一律 fail-closed；每次问答在会话日志留下成对审计事件。 |
 | **沙箱 Sandbox** | `sandbox_permissions` + `justification`（bash/write/edit） | read-only / workspace-write / danger-full-access 三档文件策略；Windows 上用 WRITE_RESTRICTED 受限令牌 + 工作区/私有临时目录 ACL 授权 + Low 完整性标签约束子进程写入；文件工具走进程内 fence；被拒后可申请"严格更宽"的一次性升级（经审批）。 |
+| **MCP** | `mcp__<server>__<tool>` 外部工具 + `list_mcp_resources` / `list_mcp_resource_templates` / `read_mcp_resource` | 连接外部 Model Context Protocol 服务器（stdio / Streamable HTTP，手写 JSON-RPC 零依赖）；工具热插拔进所有会话（含子代理）；原子工具世代交换（拉取失败保旧、冲突整批拒绝）；指数退避自动重连（500ms→30s、10 次预算、稳定 30s 重置）；子进程环境清洗（剥离宿主 KEY/TOKEN/SECRET/PASSWORD 与 MYAGENT_* 变量）；服务器 instructions 注入系统提示词（32KB 上限）；设置 → MCP 管理（表单 / 社区 JSON 导入 / 测试连接 / 重连），右侧「MCP」页签看状态与工具清单。 |
 | **性能与用量 Stats** | 输入框下方状态行（UI） | 参照 harness StatsPills / ContextMeter / TurnUsagePanel：活动胶囊（轮/步数 · tok/s 输出速度）、用量胶囊（全日志 token 总量 · 缓存命中%）、环形上下文占用表（已用/窗口 + 系统提示词/工具定义/对话消息分解）；点击弹出明细面板；compact/detailed 两档显示模式。 |
 
 这些能力均以事件溯源实现：状态从会话事件流折叠而来，重启/恢复后自动还原；数据存放在 `~/.myagent/`。驱动层与 deepseek-harness 对齐：Agent 具备 `next-turn` / `next-step` inbox 与 `followup` / `steer` / `inject` / `whenIdle`；`exit_plan_mode` 通过宿主提问服务等待人工批准；Goal 走 idle 后的自动续跑；Schedule 用定时器投递；Workflow 的 `agent()` 真正派生子 Agent。
@@ -81,7 +82,7 @@ UI 亦按 harness 客户端形态复刻：输入框上方的目标条（编辑/�
 
 `workflow` 现在执行的是**模型编写的 JavaScript**（由 Jint 沙箱运行，无 fs/network/timer/Node API），可用钩子：`agent(prompt, opts?)`、`pipeline(items, ...stages)`、`parallel(thunks)`、`phase(title)`、`log(message)`、`args`。`run_in_background` 会返回 job id，结果通过 `job_output` 收取。
 
-- **查看状态**：右侧栏「文件 / 目标 / 计划 / 团队 / 定时 / 流程 / 成员 / 后台」八个页签实时展示各能力状态，随会话事件自动刷新。
+- **查看状态**：右侧栏「文件 / 目标 / 计划 / 团队 / 定时 / 流程 / 成员 / 后台 / MCP」九个页签实时展示各能力状态，随会话事件自动刷新。
 - **无需 API Key 也能体验**：默认 `mock` Provider 内置关键词触发（目标/团队/定时/工作流/提交计划），可直接看到工具调用与事件流转；接入真实模型后由模型自由判断何时调用。
 - **Goal 自动续跑**：目标 active 且就绪时，每轮结束自动带 `<goal_round>` 提示继续，直到完成、暂停或达到轮次上限；complete/blocked 会注入 `<goal_complete>` / `<goal_blocked>` 收尾提示。
 - **Plan 审批**：`exit_plan_mode` 会阻塞等待，输入框上方弹出审批面板，点「批准计划」退出计划模式，点「继续讨论」把反馈带回模型。目标条（编辑/暂停/恢复/清除）也在输入框上方。
@@ -113,8 +114,31 @@ UI 亦按 harness 客户端形态复刻：输入框上方的目标条（编辑/�
 
 **UI**：输入框上方红色「沙箱权限审批」面板（工具名 + 理由 + 拒绝/仅本次允许）；输入框左下角权限预设下拉；设置 →「权限与沙箱」页配置新会话默认预设、沙箱默认模式、额外可写目录。mock 模式说"演示沙箱升级"即可免 Key 体验完整审批流。
 
+#### MCP（参照 deepseek-harness mcp-client / mcp-manager / mcp-resources，C# 实现）
+
+连接外部 Model Context Protocol 服务器，把它们的工具与资源接入 Agent。**手写 JSON-RPC 2.0，零第三方依赖**（与 Llm Provider 同风格）。
+
+- **传输**：stdio（本地子进程，Windows 下 `.cmd/.bat` 自动经 cmd 包装）与 Streamable HTTP（JSON / SSE 双响应、`Mcp-Session-Id` 会话、可选 GET 通知流）。协议版本 `2025-03-26`，支持回退协商。
+- **工具命名**：`mcp__<server>__<tool>`（与 Claude Code / harness 同形态）；namespace 只用本地配置名；超长/非法字符规范化后追加 SHA-256 短 hash 防撞；`tools/call` 永远发原始名。
+- **可靠性**（harness 对齐）：原子工具世代交换（拉取失败保留旧工具集、重名/冲突整批拒绝）；指数退避自动重连（500ms→30s、连续失败 10 次预算、稳定 30s 重置）；断线期间工具仍列出但调用明确失败；错误码区分未发送（`MCP_SERVER_UNAVAILABLE`）/ 结果未知（`MCP_TIMEOUT` / `MCP_CONNECTION_CLOSED`）/ 服务器报错（`MCP_TOOL_ERROR`）。
+- **安全**：stdio 子进程环境先剥离匹配 `KEY|PASSWORD|SECRET|TOKEN` 的变量与全部 `MYAGENT_*`，再合并配置显式 `env`——宿主 API Key 不会漏给第三方服务器。
+- **资源**：三个共享工具 `list_mcp_resources` / `list_mcp_resource_templates` / `read_mcp_resource`（显式指定服务器，按需读取；二进制 blob 以占位文字呈现）；无 resources 能力的服务器本地返回空页。服务器 instructions 注入系统提示词（32KB 上限）。
+- **管理**：设置 →「MCP」页——服务器列表（状态点/启用开关/编辑/删除/重连/测试连接 probe）、添加表单（stdio/http 字段联动、写入期校验）、粘贴社区 `{"mcpServers":{…}}` JSON 导入、**导出 JSON**（同一社区格式，可选包含/掩码密钥、仅导出启用项，支持复制到剪贴板或保存文件，便于备份/换机/分享）。右侧栏「MCP」页签实时展示各服务器状态与工具清单。配置存 `settings.json`，全局共享（含子代理），差量对账：改哪条重建哪条。
+
+示例（本地 Python 服务器）：
+
+```json
+{ "mcpServers": { "douyin": {
+    "command": "python",
+    "args": ["D:\\tools\\douyin-mcp\\server.py"],
+    "env": { "DOUYIN_COOKIE": "…" }
+} } }
+```
+
+冒烟测试：`dotnet run --project Test/Mcp.Smoke`（内置 stdio echo 夹具 + 进程内 HTTP 假服务器，覆盖握手/发现/调用/超时/重连/环境清洗/资源/对账/会话集成，47 项断言）。
+
 ### 桌面客户端（WPF）
-- 三栏布局：工作区/会话侧栏（可折叠）、聊天区、右侧八个能力页签。
+- 三栏布局：工作区/会话侧栏（可折叠）、聊天区、右侧九个能力页签。
 - 输入框上方按 harness 形态呈现目标条、计划模式芯片与审批面板。
 - 输入框下方性能用量状态行（参照 harness StatsPills + ContextMeter）：活动胶囊「N 轮 M 步 · X tok/s」、用量胶囊「总量 · 缓存命中 X%」、右侧环形上下文占用表「X%」；点击弹明细（模型/工具用时、TTFT、TPS；未缓存输入/缓存读取/缓存写入/输出精确值 + provider·model；上下文已用/窗口 + 系统提示词/工具定义/对话消息分解条）。数字语义与 harness token-format 一比一（K/M 缩写、逗号分组、缓存命中永不把部分命中舍成 100%、占用四舍五入封顶 100）。设置 → 外观 →「性能与用量」可切 compact（只留速度与命中读数）/ detailed（默认，含计数与弹窗）。
 - Markdown 渲染：代码块（语言标签 + 复制 + diff 染色）、表格、列表、任务列表、引用、链接。
@@ -146,7 +170,8 @@ MyAgent.Core       核心契约：事件、内容块、工具接口、LLM 契约
    ├── MyAgent.Schedule    定时与周期任务
    ├── MyAgent.Sandbox     文件策略/fence/升级词表 + Windows ACL 受限令牌后端
    ├── MyAgent.Approval    ask/never 审批服务与成对审计事件
-   └── MyAgent.Permissions 权限预设（沙箱模式 × 审批策略）与投影
+   ├── MyAgent.Permissions 权限预设（沙箱模式 × 审批策略）与投影
+   └── MyAgent.Mcp         MCP 客户端：JSON-RPC/stdio/HTTP、重连监督、工具桥接、共享资源工具、编队管理
             ↓ 全部汇聚到
        MyAgent.App         会话管理、设置、工作区、Provider 路由、能力装配
             ↓
@@ -203,6 +228,7 @@ dotnet run --project src/MyAgent.Desktop/MyAgent.Desktop.csproj
 | `permissionPreset` | `workspace-write` | 新会话钉入的权限预设：workspace-write / danger-full-access |
 | `sandboxMode` | `workspace-write` | 会话未显式切换时的文件沙箱默认模式：read-only / workspace-write / danger-full-access |
 | `sandboxWritableRoots` | `[]` | workspace-write 额外可写的绝对目录（Windows 上仅文件工具生效） |
+| `mcpServers` | `[]` | 全局 MCP 服务器列表（所有会话共享）。每条：`name`（工具名前缀）、`enabled`、`transport`（stdio/http）、stdio 的 `command`/`args`/`env`/`cwd` 或 http 的 `url`/`headers`、`timeoutSeconds`（默认 60）。写入期校验，差量对账 |
 
 支持的环境变量：
 - `MYAGENT_HOME`：自定义数据存储根目录。
@@ -235,8 +261,11 @@ src/
   MyAgent.Sandbox/     文件策略与 Windows ACL 沙箱
   MyAgent.Approval/    审批服务与审计
   MyAgent.Permissions/ 权限预设
+  MyAgent.Mcp/         MCP 客户端（外部工具服务器）
   MyAgent.App/         应用编排层
   MyAgent.Desktop/     WPF 客户端
+Test/
+  Mcp.Smoke/           MCP 全链路冒烟测试（内置 stdio echo 夹具 + HTTP 假服务器）
 ```
 
 ---

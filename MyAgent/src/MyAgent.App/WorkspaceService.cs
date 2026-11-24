@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 
 namespace MyAgent.App;
 
@@ -33,7 +33,7 @@ public sealed class WorkspaceService
         if (!Current.Any(w => string.Equals(w.Path, oldDef, StringComparison.OrdinalIgnoreCase))) return;
         if (!Directory.Exists(newDef) && Directory.Exists(oldDef)) Directory.Move(oldDef, newDef);
         Current = [.. Current.Select(w => string.Equals(w.Path, oldDef, StringComparison.OrdinalIgnoreCase) ? w with { Path = newDef } : w)];
-        File.WriteAllText(_path, JsonSerializer.Serialize(Current, new JsonSerializerOptions { WriteIndented = true }));
+        Save();
     }
 
     private List<WorkspaceEntry> Load()
@@ -50,12 +50,16 @@ public sealed class WorkspaceService
         }
     }
 
+    private void Save() =>
+        // Atomic swap: a crash mid-write must not corrupt the workspace list.
+        Core.AtomicFile.WriteAllText(_path, JsonSerializer.Serialize(Current, new JsonSerializerOptions { WriteIndented = true }));
+
     public void Remove(string id)
     {
         lock (_gate)
         {
             Current = [.. Current.Where(w => w.Id != id)];
-            File.WriteAllText(_path, JsonSerializer.Serialize(Current, new JsonSerializerOptions { WriteIndented = true }));
+            Save();
         }
     }
 
@@ -74,7 +78,7 @@ public sealed class WorkspaceService
                 string.IsNullOrEmpty(name) ? full : name,
                 DateTimeOffset.UtcNow);
             Current = [.. Current, entry];
-            File.WriteAllText(_path, JsonSerializer.Serialize(Current, new JsonSerializerOptions { WriteIndented = true }));
+            Save();
             return entry;
         }
     }

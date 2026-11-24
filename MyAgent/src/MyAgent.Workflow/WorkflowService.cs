@@ -148,10 +148,17 @@ public sealed class WorkflowService
         {
             var activation = _subagents.Start(
                 state.Session, "spawn", label, prompt, name: null, delivery: "caller");
-            var result = activation.Result.Task.GetAwaiter().GetResult();
+            // Jint calls this hook synchronously, so the wait must block — but it must stay
+            // cancellable: a blocked GetResult() ignored cancellation and kept the workflow
+            // (and its child) alive after the user cancelled the run.
+            var result = activation.Result.Task.WaitAsync(ct).GetAwaiter().GetResult();
             output = hasSchema
                 ? (object?)new Dictionary<string, object?> { ["text"] = result.Output }
                 : result.Output;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw; // a cancelled run settles as Cancelled, not as a failed agent
         }
         catch (Exception ex)
         {

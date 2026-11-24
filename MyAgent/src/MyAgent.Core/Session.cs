@@ -170,6 +170,12 @@ public sealed class Session
 
     public event Action<SessionEvent>? EventAppended;
 
+    /// <summary>
+    /// Commits one event to the log.
+    /// <paramref name="ignorable"/> marks rebuildable per-step noise (e.g. the runtime context
+    /// block): it stays in memory for DeriveMessages but is never written to the session file,
+    /// so a long turn cannot bloat the durable log with copies of the same information.
+    /// </summary>
     public SessionEvent Append(string type, object data, bool ignorable = false)
     {
         var evt = new SessionEvent

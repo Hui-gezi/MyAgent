@@ -101,8 +101,11 @@ public sealed class SessionStore
             events.Add(JsonSerializer.Deserialize<SessionEvent>(line, Core.Session.JsonOptions)!);
         }
         session.Restore(events);
-        CloseInterruptedTurn(session);
+        // Persistence MUST be attached before the repair: CloseInterruptedTurn appends
+        // tool/result + turn/end events, and if the writer is not attached yet those never
+        // reach the file — every subsequent open would repair the same turn again.
         AttachPersistence(session);
+        CloseInterruptedTurn(session);
         return session;
     }
 
@@ -219,6 +222,9 @@ public sealed class SessionStore
         var gate = new object();
         session.EventAppended += evt =>
         {
+            // Ignorable events are rebuildable per-step noise (runtime context): keep them in
+            // memory for the live transcript, never on disk (see Session.Append).
+            if (evt.Ignorable) return;
             var line = JsonSerializer.Serialize(evt, Core.Session.JsonOptions) + "\n";
             lock (gate) File.AppendAllText(path, line, Utf8NoBom);
         };

@@ -96,9 +96,26 @@ public sealed class Agent(
 
     public void Cancel() => _turnCts?.Cancel();
 
+    /// <summary>
+    /// The single driver loop. Two rules make it lossless:
+    /// 1. after TurnAsync declines to run (pendingTurns == 0), re-check under _driverLock and
+    ///    only then publish "idle" by clearing _driver — otherwise a Followup landing between
+    ///    that decision and this task's completion would see a non-completed Task, skip starting
+    ///    a driver, and its message would sit until the next user turn (lost wakeup);
+    /// 2. clearing _driver happens under the same lock Followup uses, so exactly one driver runs.
+    /// </summary>
     private async Task KickAsync()
     {
-        while (await TurnAsync()) { }
+        while (true)
+        {
+            if (await TurnAsync()) continue;
+            lock (_driverLock)
+            {
+                if (_pendingTurns > 0) continue; // a turn was admitted while we were settling
+                _driver = null;                  // publish idle atomically with the check
+                return;
+            }
+        }
     }
 
     private async Task<bool> TurnAsync()
@@ -136,7 +153,10 @@ public sealed class Agent(
                     session.Append(SessionEventTypes.SystemMessage, new { text = system });
                     _lastCommittedSystem = system;
                 }
-                session.Append(SessionEventTypes.RequestContext, new { text = BuildRuntimeContext() });
+                // ignorable: only the newest runtime context matters (DeriveMessages keeps the
+                // last one) and it is rebuilt on every step, so persisting one per step would
+                // grow the session file forever. Ignorable events stay in memory only.
+                session.Append(SessionEventTypes.RequestContext, new { text = BuildRuntimeContext() }, ignorable: true);
 
                 var (derivedSystem, messages) = session.DeriveMessages();
                 var toolSpecs = tools.Tools.Where(t => t.IsVisible)

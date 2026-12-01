@@ -3,6 +3,13 @@
     <SolidColorBrush x:Key="BgBase" Color="#151517" />
     <SolidColorBrush x:Key="BgLayer1" Color="#232324" />
     <SolidColorBrush x:Key="BgLayer2" Color="#2C2C2E" />
+    <SolidColorBrush x:Key="ModelCard" Color="#202022" />
+    <SolidColorBrush x:Key="ModelCardHover" Color="#27272A" />
+    <SolidColorBrush x:Key="ModelCardBorder" Color="#343438" />
+    <SolidColorBrush x:Key="ModelTrackOff" Color="#48484D" />
+    <SolidColorBrush x:Key="ModelToggleThumb" Color="#F4F7F5" />
+    <SolidColorBrush x:Key="ModelAction" Color="#8BD3A3" />
+    <SolidColorBrush x:Key="ModelActionText" Color="#12341F" />
     <SolidColorBrush x:Key="ToolRowHover" Color="#3A3A3C" />
     <SolidColorBrush x:Key="SidebarFill" Color="#1A1A1C" />
     <SolidColorBrush x:Key="MenuSurface" Color="#D9232324" />

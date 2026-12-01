@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using MyAgent.Core;
 
 namespace MyAgent.Schedule;
 
@@ -37,6 +38,8 @@ public sealed class ScheduleStore
     private readonly string _path;
     private readonly object _gate = new();
     private readonly List<ScheduleRecord> _records = [];
+    private bool _loadFailed;
+    private string? _quarantinePath;
 
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -57,6 +60,8 @@ public sealed class ScheduleStore
     }
 
     public string StoragePath => _path;
+    public string? QuarantinePath { get { lock (_gate) return _quarantinePath; } }
+    public bool IsReadOnlyAfterLoadFailure { get { lock (_gate) return _loadFailed; } }
 
     private void Load()
     {
@@ -64,12 +69,43 @@ public sealed class ScheduleStore
         try
         {
             var text = File.ReadAllText(_path);
-            if (string.IsNullOrWhiteSpace(text)) return;
             var loaded = JsonSerializer.Deserialize<List<ScheduleRecord>>(text, Json);
-            if (loaded is not null) lock (_gate) _records.AddRange(loaded);
+            if (loaded is null || loaded.Any(record => record is null))
+                throw new JsonException("schedules.json must contain an array of schedule records.");
+            lock (_gate) _records.AddRange(loaded);
         }
-        catch (JsonException) { /* corrupt file: start empty rather than crash the host */ }
-        catch (IOException) { }
+        catch (JsonException)
+        {
+            lock (_gate) _loadFailed = true;
+            Quarantine();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            lock (_gate) _loadFailed = true;
+        }
+    }
+
+    private void Quarantine()
+    {
+        var destination = Path.Combine(Path.GetDirectoryName(_path)!,
+            $"schedules.corrupt-{DateTimeOffset.UtcNow.Ticks}-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.Move(_path, destination);
+            lock (_gate) _quarantinePath = destination;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The original remains in place and saves stay blocked until storage is readable again.
+        }
+    }
+
+    private void EnsureStorageReady()
+    {
+        if (!_loadFailed) return;
+        var detail = _quarantinePath is null ? _path : $"The original was moved to '{_quarantinePath}'.";
+        throw new HarnessError("schedule_storage_unavailable",
+            $"Schedule storage could not be loaded safely; changes are disabled. {detail}");
     }
 
     public IReadOnlyList<ScheduleRecord> List(bool? active = null, int limit = 100, int offset = 0)
@@ -94,7 +130,11 @@ public sealed class ScheduleStore
 
     public void Add(ScheduleRecord record)
     {
-        lock (_gate) _records.Add(record);
+        lock (_gate)
+        {
+            EnsureStorageReady();
+            _records.Add(record);
+        }
         Save();
     }
 
@@ -102,6 +142,7 @@ public sealed class ScheduleStore
     {
         lock (_gate)
         {
+            EnsureStorageReady();
             var record = _records.FirstOrDefault(r => r.Id == id);
             if (record is null) return false;
             mutate(record);
@@ -113,7 +154,11 @@ public sealed class ScheduleStore
     public bool Delete(string id)
     {
         bool removed;
-        lock (_gate) removed = _records.RemoveAll(r => r.Id == id) > 0;
+        lock (_gate)
+        {
+            EnsureStorageReady();
+            removed = _records.RemoveAll(r => r.Id == id) > 0;
+        }
         if (removed) Save();
         return removed;
     }
@@ -122,6 +167,7 @@ public sealed class ScheduleStore
     {
         lock (_gate)
         {
+            EnsureStorageReady();
             var text = JsonSerializer.Serialize(_records, Json);
             // Atomic swap: an interrupted write must not wipe the reminder list.
             Core.AtomicFile.WriteAllText(_path, text);

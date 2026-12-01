@@ -1,13 +1,49 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using MyAgent.Core;
 
 namespace MyAgent.App;
 
+public sealed class ProviderProfile
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("protocol")]
+    public string Protocol { get; set; } = "";
+
+    [JsonPropertyName("apiKey")]
+    public string ApiKey { get; set; } = "";
+
+    [JsonPropertyName("baseUrl")]
+    public string BaseUrl { get; set; } = "";
+
+    [JsonPropertyName("model")]
+    public string Model { get; set; } = "";
+
+    [JsonPropertyName("modelCatalog")]
+    public List<string> ModelCatalog { get; set; } = [];
+
+    [JsonPropertyName("thinking")]
+    public bool Thinking { get; set; } = true;
+
+    [JsonPropertyName("contextWindow")]
+    public int ContextWindow { get; set; } = 1_048_576;
+
+    [JsonPropertyName("maxOutputTokens")]
+    public int MaxOutputTokens { get; set; } = 8192;
+
+    [JsonPropertyName("effort")]
+    public string Effort { get; set; } = "high";
+}
+
 public sealed class HarnessSettings
 {
     [JsonPropertyName("provider")]
     public string Provider { get; set; } = "mock";
+
+    [JsonPropertyName("enabledProviders")]
+    public List<string> EnabledProviders { get; set; } = [];
 
     [JsonPropertyName("apiKey")]
     public string ApiKey { get; set; } = "";
@@ -45,11 +81,126 @@ public sealed class HarnessSettings
     [JsonPropertyName("modelCatalogProvider")]
     public string ModelCatalogProvider { get; set; } = "";
 
+    [JsonPropertyName("providerProfiles")]
+    public Dictionary<string, ProviderProfile> ProviderProfiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>静态指令与记忆是两条独立轨道，各自可关。
+    /// 全局静态指令 = ~/.myagent/AGENTS.md；项目静态指令 = 工作区 AGENTS.md / CLAUDE.md / AGENTS.local.md；
+    /// 记忆 = memory/ 下的 MEMORY.md 索引 + 主题文件（机器维护）。</summary>
+    [JsonPropertyName("globalInstructionsEnabled")]
+    public bool GlobalInstructionsEnabled { get; set; } = true;
+
+    [JsonPropertyName("projectInstructionsEnabled")]
+    public bool ProjectInstructionsEnabled { get; set; } = true;
+
+    /// <summary>记忆总开关（兼容旧配置）。有效状态 = MemoryEnabled &amp;&amp; 对应的分开关。</summary>
+    [JsonPropertyName("memoryEnabled")]
+    public bool MemoryEnabled { get; set; } = true;
+
+    /// <summary>全局记忆独立开关：只影响 ~/.myagent/memory/，关掉后其他项目记忆照常。</summary>
+    [JsonPropertyName("globalMemoryEnabled")]
+    public bool GlobalMemoryEnabled { get; set; } = true;
+
+    /// <summary>项目记忆独立开关：只影响 &lt;dataHome&gt;/memory/&lt;工作区&gt;/。</summary>
+    [JsonPropertyName("projectMemoryEnabled")]
+    public bool ProjectMemoryEnabled { get; set; } = true;
+
+    public bool IsGlobalMemoryEnabled => MemoryEnabled && GlobalMemoryEnabled;
+    public bool IsProjectMemoryEnabled => MemoryEnabled && ProjectMemoryEnabled;
+
+    public string ActiveProtocol =>
+        GetProviderProfile(Provider)?.Protocol is { Length: > 0 } protocol
+            ? protocol
+            : HarnessSettings.ProtocolForProvider(Provider);
+
+    public string ActiveName =>
+        GetProviderProfile(Provider)?.Name is { Length: > 0 } name
+            ? name
+            : HarnessSettings.DefaultProviderName(ActiveProtocol);
+
+    public ProviderProfile? GetProviderProfile(string provider)
+    {
+        var normalized = NormalizeProviderName(provider);
+        return ProviderProfiles.TryGetValue(normalized, out var profile) ? profile : null;
+    }
+
+    internal void RememberCurrentProvider()
+    {
+        var provider = NormalizeProviderName(Provider);
+        Provider = provider;
+        var profile = GetProviderProfile(provider);
+        if (profile is null)
+        {
+            profile = new ProviderProfile();
+            ProviderProfiles[provider] = profile;
+        }
+        if (string.IsNullOrWhiteSpace(profile.Protocol))
+            profile.Protocol = ProtocolForProvider(provider);
+        if (string.IsNullOrWhiteSpace(profile.Name))
+            profile.Name = DefaultProviderName(profile.Protocol);
+        profile.ApiKey = ApiKey;
+        profile.BaseUrl = BaseUrl;
+        profile.Model = Model;
+        profile.ModelCatalog = ModelCatalog is { } catalog ? [.. catalog] : [];
+        profile.Thinking = Thinking;
+        profile.ContextWindow = ContextWindow;
+        profile.MaxOutputTokens = MaxOutputTokens;
+        profile.Effort = Effort;
+    }
+
+    internal void RestoreProvider(string provider)
+    {
+        var normalized = NormalizeProviderName(provider);
+        var profile = GetProviderProfile(normalized)
+            ?? throw new HarnessError("provider_not_found", $"服务商配置 '{normalized}' 不存在。");
+        Provider = normalized;
+        ApiKey = profile.ApiKey ?? "";
+        BaseUrl = profile.BaseUrl ?? "";
+        Model = string.IsNullOrEmpty(profile.Model) ? DefaultModel(profile.Protocol) : profile.Model;
+        ModelCatalog = profile.ModelCatalog is { } catalog ? [.. catalog] : [];
+        ModelCatalogProvider = normalized;
+        Thinking = profile.Thinking;
+        ContextWindow = profile.ContextWindow;
+        MaxOutputTokens = profile.MaxOutputTokens;
+        Effort = profile.Effort;
+    }
+
+    internal static string NormalizeProviderName(string? provider) =>
+        string.IsNullOrWhiteSpace(provider) ? "mock" : provider == "deepseek" ? "anthropic" : provider;
+
+    internal static string ProtocolForProvider(string provider) => provider switch
+    {
+        "mock" => "mock",
+        "anthropic" => "anthropic",
+        _ => "openai-compat",
+    };
+
+    internal static string DefaultProviderName(string protocol) => protocol switch
+    {
+        "mock" => "Mock（无 Key 演示）",
+        "anthropic" => "Anthropic 协议",
+        _ => "OpenAI 兼容",
+    };
+
+    public static bool IsSupportedProtocol(string? protocol) =>
+        protocol is "mock" or "anthropic" or "openai-compat";
+
+    internal static string DefaultModel(string protocol) => protocol switch
+    {
+        "mock" => "mock",
+        "openai-compat" => "deepseek-chat",
+        _ => MyAgent.Llm.ModelIds.Flash,
+    };
+
     // ---- permission & sandbox (mirrors dsh-permission-presets / dsh-sandbox-policy settings) ----
 
     /// <summary>Preset pinned into a newly created session (workspace-write / danger-full-access).</summary>
     [JsonPropertyName("permissionPreset")]
     public string PermissionPreset { get; set; } = "workspace-write";
+
+    /// <summary>Whether permissionPreset was explicitly stored; an absent value is inferred from the independent defaults.</summary>
+    [JsonIgnore]
+    public bool PermissionPresetConfigured { get; set; }
 
     /// <summary>Deployment default file-sandbox mode beneath a session override.</summary>
     [JsonPropertyName("sandboxMode")]
@@ -140,18 +291,29 @@ public sealed class SettingsService
     private HarnessSettings Load()
     {
         HarnessSettings settings;
+        var json = File.Exists(_path) ? File.ReadAllText(_path) : null;
         try
         {
-            settings = File.Exists(_path)
-                ? JsonSerializer.Deserialize<HarnessSettings>(File.ReadAllText(_path)) ?? new HarnessSettings()
-                : new HarnessSettings();
+            settings = json is null
+                ? new HarnessSettings()
+                : JsonSerializer.Deserialize<HarnessSettings>(json) ?? new HarnessSettings();
+            if (json is not null)
+            {
+                using var document = JsonDocument.Parse(json);
+                settings.PermissionPresetConfigured = document.RootElement.TryGetProperty(
+                    "permissionPreset", out _);
+            }
         }
         catch (JsonException)
         {
             settings = new HarnessSettings();
         }
 
-        if (settings.Provider == "deepseek") settings.Provider = "anthropic";
+        settings.Provider = HarnessSettings.NormalizeProviderName(settings.Provider);
+        settings.ApiKey ??= "";
+        settings.BaseUrl ??= "";
+        settings.Model ??= HarnessSettings.DefaultModel(
+            HarnessSettings.ProtocolForProvider(settings.Provider));
         if (settings.ModelCatalogProvider == "deepseek") settings.ModelCatalogProvider = "anthropic";
         var envKey = Environment.GetEnvironmentVariable("MYAGENT_API_KEY");
         if (!string.IsNullOrEmpty(envKey) && string.IsNullOrEmpty(settings.ApiKey))
@@ -162,7 +324,89 @@ public sealed class SettingsService
         var envBase = Environment.GetEnvironmentVariable("MYAGENT_BASE_URL");
         if (!string.IsNullOrEmpty(envBase) && string.IsNullOrEmpty(settings.BaseUrl))
             settings.BaseUrl = envBase;
+        settings.ProviderProfiles = NormalizeProfiles(settings.ProviderProfiles);
+        settings.RememberCurrentProvider();
+        settings.EnabledProviders = NormalizeEnabledProviders(
+            settings.ProviderProfiles, settings.EnabledProviders, settings.Provider);
+        if (!settings.EnabledProviders.Contains(settings.Provider, StringComparer.OrdinalIgnoreCase))
+            settings.RestoreProvider(settings.EnabledProviders[0]);
         return settings;
+    }
+
+    private static Dictionary<string, ProviderProfile> NormalizeProfiles(
+        Dictionary<string, ProviderProfile>? profiles, bool strict = false)
+    {
+        var normalized = new Dictionary<string, ProviderProfile>(StringComparer.OrdinalIgnoreCase);
+        if (profiles is null)
+        {
+            if (strict) throw new HarnessError("settings_invalid", "至少需要保留一个服务商配置。");
+            return normalized;
+        }
+        foreach (var pair in profiles.OrderBy(p => p.Key == HarnessSettings.NormalizeProviderName(p.Key) ? 0 : 1))
+        {
+            if (string.IsNullOrWhiteSpace(pair.Key) || pair.Value is null)
+            {
+                if (strict) throw new HarnessError("settings_invalid", "服务商配置 ID 和内容不能为空。");
+                continue;
+            }
+            var provider = HarnessSettings.NormalizeProviderName(pair.Key);
+            if (normalized.ContainsKey(provider)) continue;
+            var profile = pair.Value;
+            var inferredProtocol = HarnessSettings.ProtocolForProvider(provider);
+            if (!HarnessSettings.IsSupportedProtocol(profile.Protocol))
+            {
+                if (strict && !string.IsNullOrWhiteSpace(profile.Protocol))
+                    throw new HarnessError("settings_invalid", $"服务商配置 '{provider}' 的协议不受支持。");
+                profile.Protocol = inferredProtocol;
+            }
+            profile.Name = string.IsNullOrWhiteSpace(profile.Name)
+                ? HarnessSettings.DefaultProviderName(profile.Protocol)
+                : profile.Name.Trim();
+            profile.ApiKey ??= "";
+            profile.BaseUrl ??= "";
+            profile.Model = string.IsNullOrWhiteSpace(profile.Model)
+                ? HarnessSettings.DefaultModel(profile.Protocol)
+                : profile.Model.Trim();
+            profile.ModelCatalog ??= [];
+            profile.ModelCatalog = profile.ModelCatalog
+                .Where(model => !string.IsNullOrWhiteSpace(model))
+                .Select(model => model.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            profile.Effort = string.IsNullOrWhiteSpace(profile.Effort) ? "high" : profile.Effort;
+            if (profile.ContextWindow < 8_192 || profile.MaxOutputTokens < 256)
+            {
+                if (strict)
+                    throw new HarnessError("settings_invalid", $"服务商配置 '{provider}' 的上下文或输出上限不合法。");
+                profile.ContextWindow = profile.ContextWindow < 8_192 ? 1_048_576 : profile.ContextWindow;
+                profile.MaxOutputTokens = profile.MaxOutputTokens < 256 ? 8_192 : profile.MaxOutputTokens;
+            }
+            normalized.Add(provider, profile);
+        }
+        if (normalized.Count == 0 && strict)
+            throw new HarnessError("settings_invalid", "不能删除最后一个服务商配置。");
+        return normalized;
+    }
+
+    private static List<string> NormalizeEnabledProviders(
+        IReadOnlyDictionary<string, ProviderProfile> profiles,
+        IEnumerable<string>? enabledProviders,
+        string selectedProvider)
+    {
+        var normalized = new List<string>();
+        if (enabledProviders is not null)
+        {
+            foreach (var provider in enabledProviders)
+            {
+                var id = HarnessSettings.NormalizeProviderName(provider);
+                if (profiles.ContainsKey(id) && !normalized.Contains(id, StringComparer.OrdinalIgnoreCase))
+                    normalized.Add(id);
+            }
+        }
+        var selected = HarnessSettings.NormalizeProviderName(selectedProvider);
+        if (normalized.Count == 0 && profiles.ContainsKey(selected)) normalized.Add(selected);
+        if (normalized.Count == 0 && profiles.Count > 0) normalized.Add(profiles.Keys.First());
+        return normalized;
     }
 
     public HarnessSettings Update(JsonElement patch)
@@ -181,13 +425,17 @@ public sealed class SettingsService
                 // the whole patch instead of letting the raw CLR exception escape to the UI.
                 throw new HarnessError("settings_invalid", $"settings 字段类型不合法：{ex.Message}");
             }
+            catch (JsonException ex)
+            {
+                throw new HarnessError("settings_invalid", $"settings JSON 不合法：{ex.Message}");
+            }
             catch (FormatException ex)
             {
                 throw new HarnessError("settings_invalid", $"settings 字段格式不合法：{ex.Message}");
             }
-            Current = updated;
-            // Atomic swap: a crash mid-write must never leave settings.json empty (it holds the API key).
+            // Publish memory only after the atomic disk swap succeeds.
             AtomicFile.WriteAllText(_path, JsonSerializer.Serialize(updated, new JsonSerializerOptions { WriteIndented = true }));
+            Current = updated;
         }
         Changed?.Invoke();
         return Current;
@@ -195,11 +443,30 @@ public sealed class SettingsService
 
     private static void ApplyPatch(JsonElement patch, HarnessSettings updated)
     {
+        string? requestedProvider = null;
+        List<string>? requestedEnabledProviders = null;
+        var profilesChanged = false;
+        var legacyProviderCreated = false;
+        if (patch.TryGetProperty("providerProfiles", out var profilesValue))
+        {
+            updated.ProviderProfiles = NormalizeProfiles(
+                JsonSerializer.Deserialize<Dictionary<string, ProviderProfile>>(profilesValue.GetRawText()), strict: true);
+            profilesChanged = true;
+        }
+        if (patch.TryGetProperty("provider", out var providerValue))
+            requestedProvider = HarnessSettings.NormalizeProviderName(providerValue.GetString());
+
         foreach (var property in patch.EnumerateObject())
         {
             switch (property.Name)
             {
-                case "provider": updated.Provider = property.Value.GetString() ?? updated.Provider; break;
+                case "provider": break;
+                case "enabledProviders":
+                    requestedEnabledProviders = property.Value.EnumerateArray()
+                        .Select(v => v.GetString() ?? "")
+                        .ToList();
+                    break;
+                case "providerProfiles": break;
                 case "apiKey": updated.ApiKey = property.Value.GetString() ?? ""; break;
                 case "baseUrl": updated.BaseUrl = property.Value.GetString() ?? ""; break;
                 case "model": updated.Model = property.Value.GetString() ?? updated.Model; break;
@@ -221,7 +488,10 @@ public sealed class SettingsService
                         .ToList();
                     break;
                 case "modelCatalogProvider": updated.ModelCatalogProvider = property.Value.GetString() ?? ""; break;
-                case "permissionPreset": updated.PermissionPreset = property.Value.GetString() ?? updated.PermissionPreset; break;
+                case "permissionPreset":
+                    updated.PermissionPreset = property.Value.GetString() ?? updated.PermissionPreset;
+                    updated.PermissionPresetConfigured = true;
+                    break;
                 case "sandboxMode": updated.SandboxMode = property.Value.GetString() ?? updated.SandboxMode; break;
                 case "performanceUsage":
                     var mode = property.Value.GetString();
@@ -272,7 +542,68 @@ public sealed class SettingsService
                     MyAgent.Mcp.McpServerConfig.ValidateAll(servers);
                     updated.McpServers = servers;
                     break;
+                case "globalInstructionsEnabled":
+                    if (property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        updated.GlobalInstructionsEnabled = property.Value.GetBoolean();
+                    break;
+                case "projectInstructionsEnabled":
+                    if (property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        updated.ProjectInstructionsEnabled = property.Value.GetBoolean();
+                    break;
+                case "memoryEnabled":
+                    if (property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        updated.MemoryEnabled = property.Value.GetBoolean();
+                    break;
+                case "globalMemoryEnabled":
+                    if (property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        updated.GlobalMemoryEnabled = property.Value.GetBoolean();
+                    break;
+                case "projectMemoryEnabled":
+                    if (property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        updated.ProjectMemoryEnabled = property.Value.GetBoolean();
+                    break;
             }
         }
+        if (requestedProvider is not null)
+        {
+            if (!profilesChanged && updated.GetProviderProfile(requestedProvider) is null &&
+                requestedProvider is "mock" or "anthropic" or "openai-compat")
+            {
+                updated.ProviderProfiles[requestedProvider] = new ProviderProfile
+                {
+                    Name = HarnessSettings.DefaultProviderName(HarnessSettings.ProtocolForProvider(requestedProvider)),
+                    Protocol = HarnessSettings.ProtocolForProvider(requestedProvider),
+                    Model = HarnessSettings.DefaultModel(HarnessSettings.ProtocolForProvider(requestedProvider)),
+                };
+                legacyProviderCreated = true;
+            }
+            updated.Provider = requestedProvider;
+            if (!legacyProviderCreated)
+                updated.RestoreProvider(requestedProvider);
+        }
+        else if (profilesChanged)
+        {
+            if (updated.GetProviderProfile(updated.Provider) is null)
+            {
+                var fallback = updated.ProviderProfiles.ContainsKey("mock") ? "mock" : updated.ProviderProfiles.Keys.First();
+                updated.RestoreProvider(fallback);
+            }
+            else
+            {
+                updated.RestoreProvider(updated.Provider);
+            }
+        }
+        var enabledProviders = requestedEnabledProviders is null
+            ? updated.EnabledProviders
+            : requestedEnabledProviders;
+        if (requestedProvider is not null)
+        {
+            enabledProviders = enabledProviders.Append(requestedProvider).ToList();
+        }
+        updated.EnabledProviders = NormalizeEnabledProviders(
+            updated.ProviderProfiles, enabledProviders, updated.Provider);
+        if (!updated.EnabledProviders.Contains(updated.Provider, StringComparer.OrdinalIgnoreCase))
+            updated.RestoreProvider(updated.EnabledProviders[0]);
+        updated.RememberCurrentProvider();
     }
 }

@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
 
@@ -18,6 +18,15 @@ public sealed class SessionStore
     public const string SessionFileName = "session.v4.jsonl";
 
     private static readonly UTF8Encoding Utf8NoBom = new(false);
+
+    /// <summary>Setup-only events that every fresh session carries. A session with nothing else
+    /// is "blank": it has no user/assistant/tool content and can safely change workspace.</summary>
+    private static readonly HashSet<string> SetupEventTypes = new(StringComparer.Ordinal)
+    {
+        SessionEventTypes.PermissionPreset,
+        SessionEventTypes.SandboxMode,
+        SessionEventTypes.ApprovalPolicy,
+    };
 
     /// <summary>配置锚点（settings.json / workspaces.json 所在目录）。
     /// 默认永远是 ~/.myagent，不随 MYAGENT_HOME 或数据目录设置移动——
@@ -79,10 +88,10 @@ public sealed class SessionStore
         var dir = FindSessionDirectory(id);
         if (dir is null) return null;
         var path = Path.Combine(dir, SessionFileName);
-        var lines = File.ReadAllLines(path, Encoding.UTF8);
-        if (lines.Length == 0) return null;
+        var lines = ReadLines(path);
+        if (lines.Count == 0) return null;
 
-        using var headerDoc = JsonDocument.Parse(lines[0]);
+        using var headerDoc = JsonDocument.Parse(LineContent(lines[0].Bytes));
         var header = headerDoc.RootElement;
         if (header.GetProperty("version").GetInt32() != SessionFormatVersion)
             throw new HarnessError("session_format", $"Unsupported session format version in '{path}'.");
@@ -95,10 +104,20 @@ public sealed class SessionStore
         };
 
         var events = new List<SessionEvent>();
-        foreach (var line in lines.Skip(1))
+        for (var i = 1; i < lines.Count; i++)
         {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            events.Add(JsonSerializer.Deserialize<SessionEvent>(line, Core.Session.JsonOptions)!);
+            var line = lines[i];
+            var content = LineContent(line.Bytes);
+            if (string.IsNullOrWhiteSpace(content)) continue;
+            try
+            {
+                events.Add(JsonSerializer.Deserialize<SessionEvent>(content, Core.Session.JsonOptions)!);
+            }
+            catch (JsonException) when (i == lines.Count - 1)
+            {
+                Truncate(path, line.Start);
+                break;
+            }
         }
         session.Restore(events);
         // Persistence MUST be attached before the repair: CloseInterruptedTurn appends
@@ -107,6 +126,66 @@ public sealed class SessionStore
         AttachPersistence(session);
         CloseInterruptedTurn(session);
         return session;
+    }
+
+    /// <summary>Lightweight blank check that reads event TYPES only — no Session object is
+    /// created and no persistence handler is attached. New sessions always carry setup events,
+    /// so counting Events == 0 would never match.</summary>
+    public bool IsBlank(string id)
+    {
+        var dir = FindSessionDirectory(id);
+        if (dir is null) return false;
+        var path = Path.Combine(dir, SessionFileName);
+        var lines = ReadLines(path);
+        for (var i = 1; i < lines.Count; i++)
+        {
+            var content = LineContent(lines[i].Bytes);
+            if (string.IsNullOrWhiteSpace(content)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(content);
+                var type = doc.RootElement.TryGetProperty("type", out var t) ? t.GetString() : null;
+                if (type is null || !SetupEventTypes.Contains(type)) return false;
+            }
+            catch (JsonException)
+            {
+                return false; // unreadable tail: treat as content, never move it
+            }
+        }
+        return true;
+    }
+
+    /// <summary>Moves a blank session (same id) into another workspace directory and rewrites
+    /// the header cwd. The live Session object is updated in place, so its Agent, file tools,
+    /// runtime-context and memory scope all follow the new workspace without being rebuilt.</summary>
+    public bool MoveSession(Core.Session session, string newCwd)
+    {
+        var oldDir = SessionDirectory(session.Cwd, session.Id);
+        var newDir = SessionDirectory(newCwd, session.Id);
+        if (string.Equals(oldDir, newDir, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!Directory.Exists(oldDir) || Directory.Exists(newDir)) return false;
+
+        Directory.CreateDirectory(Path.GetDirectoryName(newDir)!);
+        Directory.Move(oldDir, newDir);
+
+        var path = Path.Combine(newDir, SessionFileName);
+        var lines = File.ReadAllLines(path, Utf8NoBom);
+        if (lines.Length > 0)
+        {
+            using var doc = JsonDocument.Parse(lines[0]);
+            var header = doc.RootElement;
+            lines[0] = JsonSerializer.Serialize(new
+            {
+                type = "session",
+                version = SessionFormatVersion,
+                id = header.GetProperty("id").GetString(),
+                createdAt = header.GetProperty("createdAt").GetDateTimeOffset(),
+                cwd = newCwd,
+            }, Core.Session.JsonOptions);
+            AtomicFile.WriteAllText(path, string.Join("\n", lines) + "\n", Utf8NoBom);
+        }
+        session.Cwd = newCwd;
+        return true;
     }
 
     public IReadOnlyList<SessionSummary> ListSessions(bool includeArchived = false)
@@ -157,34 +236,44 @@ public sealed class SessionStore
     {
         string? id = null, cwd = null, title = null;
         DateTimeOffset createdAt = default, updatedAt = default;
-        foreach (var line in File.ReadLines(path, Encoding.UTF8))
+        var lines = ReadLines(path);
+        for (var i = 0; i < lines.Count; i++)
         {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            using var doc = JsonDocument.Parse(line);
-            var root = doc.RootElement;
-            var type = root.GetProperty("type").GetString();
-            if (type == "session")
+            var content = LineContent(lines[i].Bytes);
+            if (string.IsNullOrWhiteSpace(content)) continue;
+            JsonDocument doc;
+            try
             {
-                id = root.GetProperty("id").GetString();
-                cwd = root.GetProperty("cwd").GetString();
-                createdAt = root.GetProperty("createdAt").GetDateTimeOffset();
-                updatedAt = createdAt;
+                doc = JsonDocument.Parse(content);
             }
-            else
+            catch (JsonException) when (i == lines.Count - 1)
             {
-                if (root.TryGetProperty("time", out var time)) updatedAt = time.GetDateTimeOffset();
-                if (type == SessionEventTypes.UserMessage && title is null &&
-                    root.TryGetProperty("data", out var userData) &&
-                    !(userData.TryGetProperty("source", out var src) && Core.Session.IsNoticeSource(src.GetString())) &&
-                    userData.TryGetProperty("text", out var text))
+                break;
+            }
+            using (doc)
+            {
+                var root = doc.RootElement;
+                var type = root.GetProperty("type").GetString();
+                if (type == "session")
                 {
-                    var first = text.GetString() ?? "";
-                    title = first.Length > 60 ? first[..60] + "…" : first;
+                    id = root.GetProperty("id").GetString();
+                    cwd = root.GetProperty("cwd").GetString();
+                    createdAt = root.GetProperty("createdAt").GetDateTimeOffset();
+                    updatedAt = createdAt;
                 }
-                if (type == SessionEventTypes.Rename &&
-                    root.TryGetProperty("data", out var renameData) &&
-                    renameData.TryGetProperty("title", out var renameTitle))
-                    title = renameTitle.GetString();
+                else
+                {
+                    if (root.TryGetProperty("time", out var time)) updatedAt = time.GetDateTimeOffset();
+                    if (type == SessionEventTypes.UserMessage && title is null &&
+                        root.TryGetProperty("data", out var userData) &&
+                        !(userData.TryGetProperty("source", out var src) && Core.Session.IsNoticeSource(src.GetString())) &&
+                        Core.Session.UserMessageTitle(userData) is { } userTitle)
+                        title = userTitle;
+                    if (type == SessionEventTypes.Rename &&
+                        root.TryGetProperty("data", out var renameData) &&
+                        renameData.TryGetProperty("title", out var renameTitle))
+                        title = renameTitle.GetString();
+                }
             }
         }
         return new SessionSummary(id ?? "", title, cwd ?? "", createdAt, updatedAt, archived);
@@ -216,22 +305,57 @@ public sealed class SessionStore
         session.Append(SessionEventTypes.TurnEnd, new { turnId, stopReason = "interrupted" });
     }
 
+    private sealed record JsonLine(byte[] Bytes, long Start);
+
+    private static List<JsonLine> ReadLines(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        var lines = new List<JsonLine>();
+        long start = 0;
+        while (start < bytes.Length)
+        {
+            var newline = Array.IndexOf(bytes, (byte)'\n', (int)start);
+            var end = newline < 0 ? bytes.Length : newline;
+            lines.Add(new JsonLine(bytes[(int)start..end], start));
+            if (newline < 0) break;
+            start = newline + 1;
+        }
+        return lines;
+    }
+
+    private static string LineContent(byte[] bytes)
+    {
+        ReadOnlySpan<byte> content = bytes;
+        if (content.Length >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF)
+            content = content[3..];
+        return Encoding.UTF8.GetString(content);
+    }
+
+    private static void Truncate(string path, long length)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        stream.SetLength(length);
+        stream.Flush(flushToDisk: true);
+    }
+
     private void AttachPersistence(Core.Session session)
     {
-        var path = Path.Combine(SessionDirectory(session.Cwd, session.Id), SessionFileName);
         var gate = new object();
         session.EventAppended += evt =>
         {
             // Ignorable events are rebuildable per-step noise (runtime context): keep them in
             // memory for the live transcript, never on disk (see Session.Append).
             if (evt.Ignorable) return;
+            // Resolve lazily: MoveSession can change Cwd, and subsequent events must land in
+            // the NEW workspace directory instead of a captured stale path.
+            var path = Path.Combine(SessionDirectory(session.Cwd, session.Id), SessionFileName);
             var line = JsonSerializer.Serialize(evt, Core.Session.JsonOptions) + "\n";
             lock (gate) File.AppendAllText(path, line, Utf8NoBom);
         };
     }
 
     private string SessionDirectory(string cwd, string id) =>
-        Path.Combine(Root, WorkspaceSlug(cwd), EscapeSegment(id));
+        Path.Combine(Root, WorkspacePath.Slug(cwd), EscapeSegment(id));
 
     private string? FindSessionDirectory(string id)
     {
@@ -242,14 +366,6 @@ public sealed class SessionStore
             if (Directory.Exists(candidate)) return candidate;
         }
         return null;
-    }
-
-    private static string WorkspaceSlug(string cwd)
-    {
-        var slug = new StringBuilder();
-        foreach (var ch in cwd)
-            slug.Append(char.IsLetterOrDigit(ch) ? ch : '-');
-        return $"--{slug.ToString().Trim('-')}--";
     }
 
     private static string EscapeSegment(string value)

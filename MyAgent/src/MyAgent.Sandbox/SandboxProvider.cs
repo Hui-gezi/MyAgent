@@ -1,4 +1,4 @@
-﻿using MyAgent.Core;
+using MyAgent.Core;
 using MyAgent.Sandbox.Windows;
 
 namespace MyAgent.Sandbox;

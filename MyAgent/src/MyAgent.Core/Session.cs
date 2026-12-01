@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace MyAgent.Core;
@@ -18,6 +18,10 @@ public static class SessionEventTypes
     public const string RequestHeader = "request/header";
     public const string RequestContext = "request/context";
     public const string Compaction = "session/compaction";
+    /// <summary>Agent/compaction failure shown as a card in the transcript. Durable:
+    /// no toast is shown, so the card must survive session switches and restarts.
+    /// Unknown to DeriveMessages — it never reaches the model or costs tokens.</summary>
+    public const string AgentError = "agent/error";
     public const string Rename = "session/rename";
     public const string TodoUpdate = "todo/update";
     public const string SessionEndSeed = "session/end-seed";
@@ -123,24 +127,47 @@ public sealed class Session
     };
 
     private readonly List<SessionEvent> _events = [];
+    private readonly object _appendGate = new();
     private long _seq;
 
     /// <summary>
     /// System-generated notice sources (mirrors harness non-user message sources:
-    /// plan-mode narration, approval-policy notice, goal continuation prompts).
+    /// plan-mode narration, approval-policy notice, goal continuation prompts,
+    /// subagent-settlement notices and teammate message relays).
     /// They MUST stay in the log — the model reads them via DeriveMessages — but the
     /// transcript renders only user-authored bubbles, and they never name a session.
     /// </summary>
     public static bool IsNoticeSource(string? source) =>
-        source is "notice" or "user-approval" or "goal-round" or "tool-goal" or "feature";
+        source is "notice" or "user-approval" or "goal-round" or "tool-goal" or "feature"
+            or "subagent-settled" or "agent-message";
 
     /// <summary>True for a user/message event carrying a system notice (hidden from the transcript).</summary>
     public static bool IsNoticeMessage(SessionEvent evt) =>
         evt.Type == SessionEventTypes.UserMessage &&
         evt.Data.TryGetProperty("source", out var src) && IsNoticeSource(src.GetString());
 
+    public static string? UserMessageTitle(JsonElement data)
+    {
+        var text = data.TryGetProperty("text", out var value) ? value.GetString() ?? "" : "";
+        if (!string.IsNullOrWhiteSpace(text))
+            return text.Length > 60 ? text[..60] + "…" : text;
+        if (data.TryGetProperty("images", out var images) && images.ValueKind == JsonValueKind.Array &&
+            images.GetArrayLength() > 0)
+        {
+            if (images.GetArrayLength() == 1 &&
+                images[0].TryGetProperty("name", out var imageName) &&
+                imageName.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(imageName.GetString()))
+                return imageName.GetString()!;
+            return images.GetArrayLength() == 1 ? "图片消息" : $"{images.GetArrayLength()} 张图片";
+        }
+        return null;
+    }
+
     public required string Id { get; init; }
-    public required string Cwd { get; init; }
+    /// <summary>Workspace root. Mutable so a BLANK session can be moved to another workspace
+    /// without recreating its id (drafts, selection and live agent stay attached).</summary>
+    public required string Cwd { get; set; }
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
     public string? Title { get; set; }
 
@@ -178,42 +205,48 @@ public sealed class Session
     /// </summary>
     public SessionEvent Append(string type, object data, bool ignorable = false)
     {
-        var evt = new SessionEvent
+        var payload = JsonSerializer.SerializeToElement(data, JsonOptions);
+        lock (_appendGate)
         {
-            Type = type,
-            Seq = Interlocked.Increment(ref _seq),
-            Time = DateTimeOffset.UtcNow,
-            Data = JsonSerializer.SerializeToElement(data, JsonOptions),
-            Ignorable = ignorable,
-        };
-        lock (_events) _events.Add(evt);
-        if (type == SessionEventTypes.Rename && evt.Data.TryGetProperty("title", out var renamed))
-            Title = renamed.GetString();
-        if (type == SessionEventTypes.UserMessage && Title is null && !IsNoticeMessage(evt) &&
-            evt.Data.TryGetProperty("text", out var text))
-        {
-            var first = text.GetString() ?? "";
-            Title = first.Length > 60 ? first[..60] + "…" : first;
+            var evt = new SessionEvent
+            {
+                Type = type,
+                Seq = ++_seq,
+                Time = DateTimeOffset.UtcNow,
+                Data = payload,
+                Ignorable = ignorable,
+            };
+            lock (_events)
+            {
+                _events.Add(evt);
+                if (type == SessionEventTypes.Rename && evt.Data.TryGetProperty("title", out var renamed))
+                    Title = renamed.GetString();
+                if (type == SessionEventTypes.UserMessage && Title is null && !IsNoticeMessage(evt) &&
+                    UserMessageTitle(evt.Data) is { } title)
+                    Title = title;
+            }
+            // Persistence subscribers run on the same ordered boundary as seq allocation
+            // and log insertion, so JSONL order cannot diverge from the in-memory log.
+            EventAppended?.Invoke(evt);
+            return evt;
         }
-        EventAppended?.Invoke(evt);
-        return evt;
     }
 
     public void Restore(IEnumerable<SessionEvent> events)
     {
-        lock (_events)
+        lock (_appendGate)
         {
-            foreach (var evt in events)
+            lock (_events)
             {
-                _events.Add(evt);
-                _seq = Math.Max(_seq, evt.Seq);
-                if (evt.Type == SessionEventTypes.Rename && evt.Data.TryGetProperty("title", out var renamed))
-                    Title = renamed.GetString();
-                if (evt.Type == SessionEventTypes.UserMessage && Title is null && !IsNoticeMessage(evt) &&
-                    evt.Data.TryGetProperty("text", out var text))
+                foreach (var evt in events)
                 {
-                    var first = text.GetString() ?? "";
-                    Title = first.Length > 60 ? first[..60] + "…" : first;
+                    _events.Add(evt);
+                    _seq = Math.Max(_seq, evt.Seq);
+                    if (evt.Type == SessionEventTypes.Rename && evt.Data.TryGetProperty("title", out var renamed))
+                        Title = renamed.GetString();
+                    if (evt.Type == SessionEventTypes.UserMessage && Title is null && !IsNoticeMessage(evt) &&
+                        UserMessageTitle(evt.Data) is { } title)
+                        Title = title;
                 }
             }
         }
@@ -253,7 +286,12 @@ public sealed class Session
                     break;
                 case SessionEventTypes.UserMessage:
                     if (evt.Seq <= compactedThrough) break;
-                    messages.Add(LlmMessage.User(evt.Data.GetProperty("text").GetString() ?? ""));
+                    var images = evt.Data.TryGetProperty("images", out var imageData) &&
+                                imageData.ValueKind == JsonValueKind.Array &&
+                                imageData.Deserialize<List<ImageAttachmentRef>>(JsonOptions) is { } parsed
+                        ? parsed
+                        : null;
+                    messages.Add(LlmMessage.User(evt.Data.GetProperty("text").GetString() ?? "", images));
                     break;
                 case SessionEventTypes.AssistantMessage:
                     if (evt.Seq <= compactedThrough) break;

@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
 
@@ -11,7 +11,9 @@ public sealed record McpToolInfo(string RawName, string Description, JsonElement
 /// <summary>Result of a one-shot probe: connect → handshake → list tools → close,
 /// without registering anything (mirrors the harness probeServer).</summary>
 public sealed record McpProbeResult(bool Ok, string ServerTitle, string ProtocolVersion,
-    IReadOnlyList<string> ToolNames, string? Error);
+    IReadOnlyList<string> ToolNames, string? Error, bool Truncated = false);
+
+public sealed record McpToolList(IReadOnlyList<McpToolInfo> Tools, bool Truncated);
 
 /// <summary>Supervisor for one configured server. Owns connection generations, the
 /// reconnect policy (500ms doubling to 30s, 10 consecutive failures, budget reset after
@@ -45,6 +47,7 @@ public sealed class McpConnection : IAsyncDisposable
     private string _serverTitle = "";
     private string _protocolVersion = PreferredProtocolVersion;
     private DateTimeOffset _connectedAt;
+    private long _connectedGeneration;
 
     public McpServerConfig Config { get; }
 
@@ -63,6 +66,7 @@ public sealed class McpConnection : IAsyncDisposable
     public string Instructions { get { lock (_gate) return _instructions; } }
     public bool SupportsResources { get { lock (_gate) return _supportsResources; } }
     public string ServerTitle { get { lock (_gate) return _serverTitle; } }
+    public string ProtocolVersion { get { lock (_gate) return _protocolVersion; } }
     public bool Exhausted { get { lock (_gate) return _exhausted; } }
 
     public string StderrTail => (_transport as StdioTransport)?.StderrTail ?? "";
@@ -176,6 +180,7 @@ public sealed class McpConnection : IAsyncDisposable
     {
         SetStatus("connecting", null);
         JsonRpcClient? client = null;
+        DateTimeOffset connectedAt = default;
         try
         {
             IMcpTransport transport = Config.Transport == "http"
@@ -195,7 +200,7 @@ public sealed class McpConnection : IAsyncDisposable
                 throw new McpException(McpErrorCodes.InstructionsTooLarge,
                     $"服务器 '{Config.Name}' 的 instructions 超过 32KB 上限。");
 
-            var tools = await ListToolsAsync(client, ct);
+            var listing = await ListToolsAsync(client, ct);
 
             lock (_gate)
             {
@@ -206,10 +211,12 @@ public sealed class McpConnection : IAsyncDisposable
                 _instructions = instructions;
                 _supportsResources = supportsResources;
                 _protocolVersion = version;
-                _tools = tools;
+                _tools = listing.Tools;
                 _status = "ready";
                 _error = null;
-                _connectedAt = DateTimeOffset.UtcNow;
+                connectedAt = DateTimeOffset.UtcNow;
+                _connectedAt = connectedAt;
+                _connectedGeneration = generation;
             }
             transport.SetProtocolVersion(version);
             transport.BeginServerStream();
@@ -226,8 +233,8 @@ public sealed class McpConnection : IAsyncDisposable
             lock (_gate)
             {
                 _attempts++;
-                // Stability reset: a connection that lived long enough resets the budget.
-                if (_connectedAt != default && DateTimeOffset.UtcNow - _connectedAt >= StabilityWindow)
+                // Stability belongs to this generation, never to an older live connection.
+                if (connectedAt != default && DateTimeOffset.UtcNow - connectedAt >= StabilityWindow)
                     _attempts = 1;
                 _status = "failed";
                 _error = ex.Message;
@@ -242,12 +249,14 @@ public sealed class McpConnection : IAsyncDisposable
         lock (_gate)
         {
             if (_disposed || generation != _generation) return;
-            // Stability reset applies on death too: long-lived connections earn a fresh budget.
-            if (_connectedAt != default && DateTimeOffset.UtcNow - _connectedAt >= StabilityWindow)
+            // Stability reset applies only to the generation that actually became ready.
+            if (_connectedGeneration == generation && _connectedAt != default &&
+                DateTimeOffset.UtcNow - _connectedAt >= StabilityWindow)
                 _attempts = 0;
             _status = "failed";
             _error ??= "连接已断开，正在自动重连。";
             _client = null;
+            if (_connectedGeneration == generation) _connectedAt = default;
         }
         Publish();
         KickSupervisor();
@@ -265,11 +274,11 @@ public sealed class McpConnection : IAsyncDisposable
                 if (_disposed || generation != _generation || _client is not { IsAlive: true }) return;
                 client = _client;
             }
-            var tools = await ListToolsAsync(client, _disposeCts.Token);
+            var listing = await ListToolsAsync(client, _disposeCts.Token);
             lock (_gate)
             {
                 if (generation != _generation) return;
-                _tools = tools; // atomic generation swap
+                _tools = listing.Tools; // atomic generation swap
             }
             Publish();
         }
@@ -323,7 +332,8 @@ public sealed class McpConnection : IAsyncDisposable
         throw last ?? new McpException(McpErrorCodes.LocalFailure, "MCP 握手失败。");
     }
 
-    private static async Task<IReadOnlyList<McpToolInfo>> ListToolsAsync(JsonRpcClient client, CancellationToken ct)
+    private static async Task<McpToolList> ListToolsAsync(
+        JsonRpcClient client, CancellationToken ct, bool allowTruncated = false)
     {
         var tools = new List<McpToolInfo>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -351,8 +361,14 @@ public sealed class McpConnection : IAsyncDisposable
             cursor = result.TryGetProperty("nextCursor", out var c) && c.ValueKind == JsonValueKind.String
                 ? c.GetString() : null;
             if (string.IsNullOrEmpty(cursor)) break;
+            if (page == 63)
+            {
+                if (allowTruncated) return new McpToolList(tools, true);
+                throw new McpException(McpErrorCodes.InvalidResult,
+                    "tools/list exceeded 64 pages; the tool generation was rejected as incomplete.");
+            }
         }
-        return tools;
+        return new McpToolList(tools, false);
     }
 
     /// <summary>Sends tools/call with the RAW tool name (never the public projected name).</summary>
@@ -416,10 +432,10 @@ public sealed class McpConnection : IAsyncDisposable
             IMcpTransport transport = config.Transport == "http" ? new HttpTransport(config) : new StdioTransport(config);
             client = new JsonRpcClient(transport);
             client.Start((_, _) => { });
-            var (title, _, _, _) = await HandshakeAsync(client, budget.Token);
-            var tools = await ListToolsAsync(client, budget.Token);
-            return new McpProbeResult(true, title, PreferredProtocolVersion,
-                tools.Select(t => t.RawName).ToList(), null);
+            var (title, _, _, version) = await HandshakeAsync(client, budget.Token);
+            var listing = await ListToolsAsync(client, budget.Token, allowTruncated: true);
+            return new McpProbeResult(true, title, version,
+                listing.Tools.Select(t => t.RawName).ToList(), null, listing.Truncated);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

@@ -1,4 +1,4 @@
-﻿<!-- Icon="Assets/logo.png" 仅作句柄创建前的兜底；运行时任务栏/Alt+Tab/标题栏图标由
+<!-- Icon="Assets/logo.png" 仅作句柄创建前的兜底；运行时任务栏/Alt+Tab/标题栏图标由
      WindowIconInterop 用 exe 内嵌 app.ico 的多尺寸帧经 WM_SETICON 接管（WPF 会把
      256px PNG 降采样成 24/48px，小图标发虚）。改图标需同时更新 app.ico 与 logo.png。 -->
 <Window x:Class="MyAgent.Desktop.MainWindow"
@@ -146,9 +146,60 @@
             <DockPanel Margin="0,14">
                 <Border HorizontalAlignment="Right" MaxWidth="525"
                         Background="{DynamicResource Bubble}" CornerRadius="16" Padding="14,10">
-                    <TextBox Text="{Binding Text, Mode=OneWay}" IsReadOnly="True" IsReadOnlyCaretVisible="False" IsUndoEnabled="False"
-                             Background="Transparent" BorderThickness="0" Padding="0" FontSize="14"
-                             TextWrapping="Wrap" Foreground="{DynamicResource TextPrimary}" />
+                    <StackPanel>
+                        <ItemsControl ItemsSource="{Binding Images}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="0,0,8,8" Width="180">
+                                        <Button Width="180" Height="120" Cursor="Hand"
+                                                Background="Transparent" BorderThickness="0" Padding="0"
+                                                ToolTip="查看大图" Click="PreviewImage_Click"
+                                                AutomationProperties.AutomationId="PreviewChatImageBtn">
+                                        <Border Height="120" CornerRadius="10" Background="{DynamicResource BgLayer2}"
+                                                ClipToBounds="True">
+                                            <Grid>
+                                                <Image Stretch="Uniform" MouseLeftButtonUp="PreviewImage_Click">
+                                                    <Image.Style>
+                                                        <Style TargetType="Image">
+                                                            <Setter Property="Source" Value="{Binding Preview}" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding Preview}" Value="{x:Null}">
+                                                                    <Setter Property="Source" Value="{Binding Path}" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Image.Style>
+                                                </Image>
+                                                <TextBlock Text="图片已丢失" Foreground="{DynamicResource TextTertiary}"
+                                                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                           Visibility="{Binding IsMissing, Converter={StaticResource BoolVis}}" />
+                                            </Grid>
+                                        </Border>
+                                        </Button>
+                                        <TextBlock Text="{Binding Name}" FontSize="11" Margin="0,4,0,0"
+                                                   Foreground="{DynamicResource TextTertiary}" TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBox Text="{Binding Text, Mode=OneWay}" IsReadOnly="True" IsReadOnlyCaretVisible="False" IsUndoEnabled="False"
+                                 Background="Transparent" BorderThickness="0" Padding="0" FontSize="14"
+                                 TextWrapping="Wrap" Foreground="{DynamicResource TextPrimary}">
+                            <TextBox.Style>
+                                <Style TargetType="TextBox">
+                                    <Setter Property="Visibility" Value="Visible" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Text}" Value="">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBox.Style>
+                        </TextBox>
+                    </StackPanel>
                 </Border>
             </DockPanel>
         </DataTemplate>
@@ -767,7 +818,7 @@
                     </StackPanel>
                 </Button>
                 <Border DockPanel.Dock="Bottom" BorderBrush="{DynamicResource BorderL1}" BorderThickness="0,1,0,0" Padding="12,10">
-                    <Button Click="Settings_Click">
+                    <Button Click="Settings_Click" AutomationProperties.AutomationId="SettingsBtn">
                         <Button.Style>
                             <Style TargetType="Button" BasedOn="{StaticResource RowButton}">
                                 <Setter Property="Padding" Value="10,8" />
@@ -1053,7 +1104,8 @@
 
                     <!-- input card -->
                     <Border x:Name="InputCard" BorderBrush="{DynamicResource BorderL2}" BorderThickness="1"
-                            CornerRadius="20" Background="{DynamicResource BgLayer1}" Padding="12,10,12,8">
+                            CornerRadius="20" Background="{DynamicResource BgLayer1}" Padding="12,10,12,8"
+                            AllowDrop="True" PreviewDragOver="InputCard_PreviewDragOver" PreviewDrop="InputCard_PreviewDrop">
                         <Border.Effect>
                             <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.05" Color="#0F1115" />
                         </Border.Effect>
@@ -1112,6 +1164,52 @@
                                     </ListBox>
                                 </Border>
                             </Popup>
+                            <ItemsControl x:Name="PendingImageList" Margin="0,0,0,8"
+                                          AutomationProperties.AutomationId="PendingImageList">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Width="210" Height="66" Margin="0,0,8,6" CornerRadius="10"
+                                                Background="{DynamicResource BgLayer2}" BorderBrush="{DynamicResource BorderL2}"
+                                                BorderThickness="1">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="58" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="28" />
+                                                </Grid.ColumnDefinitions>
+                                                <Button Grid.Column="0" Width="58" Height="58" Margin="0,0,0,0"
+                                                        Background="Transparent" BorderThickness="0" Padding="0"
+                                                        Cursor="Hand" ToolTip="查看大图" Click="PreviewImage_Click"
+                                                        AutomationProperties.AutomationId="PreviewPendingImageBtn">
+                                                <Border Width="50" Height="50" Margin="4,0,0,0"
+                                                        CornerRadius="8" Background="{DynamicResource BgLayer1}" ClipToBounds="True">
+                                                    <Image Source="{Binding Preview}" Stretch="Uniform" MouseLeftButtonUp="PreviewImage_Click" />
+                                                </Border>
+                                                </Button>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="8,0,0,0">
+                                                    <TextBlock Text="{Binding Name}" FontSize="11.5" TextTrimming="CharacterEllipsis"
+                                                               Foreground="{DynamicResource TextPrimary}" />
+                                                    <TextBlock Text="{Binding SizeText}" FontSize="10.5" Margin="0,3,0,0"
+                                                               Foreground="{DynamicResource TextTertiary}" />
+                                                </StackPanel>
+                                                <Button Grid.Column="2" Width="26" Height="26" Margin="0,0,2,0" Padding="0"
+                                                        Background="Transparent" BorderThickness="0" Foreground="{DynamicResource TextSecondary}"
+                                                        Cursor="Hand" ToolTip="移除图片"
+                                                        AutomationProperties.AutomationId="RemovePendingImageBtn"
+                                                        AutomationProperties.Name="移除图片"
+                                                        Click="RemovePendingImage_Click">
+                                                    <Path Data="{StaticResource CapCloseGeo}"
+                                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                          StrokeThickness="1.8" Width="12" Height="12" Stretch="Uniform" />
+                                                </Button>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
                             <Grid>
                                 <!-- MinHeight：默认约两行的输入空间，随内容继续长高至 MaxHeight 后内滚 -->
                                 <TextBox x:Name="InputBox" AcceptsReturn="True" TextWrapping="Wrap"
@@ -1122,7 +1220,7 @@
                                          PreviewKeyDown="InputBox_PreviewKeyDown"
                                          TextChanged="InputBox_TextChanged"
                                          LostKeyboardFocus="InputBox_LostKeyboardFocus" />
-                                <TextBlock Text="给 MyAgent 发送消息…" Foreground="{DynamicResource TextTertiary}"
+                                <TextBlock x:Name="InputPlaceholder" Text="给 MyAgent 发送消息…" Foreground="{DynamicResource TextTertiary}"
                                            IsHitTestVisible="False" FontSize="14" Padding="2,0,0,4">
                                     <TextBlock.Style>
                                         <Style TargetType="TextBlock">
@@ -1173,10 +1271,11 @@
                                           VerticalAlignment="Center" HorizontalAlignment="Left"
                                           ToolTip="权限预设：沙箱模式 + 审批策略（作用于当前会话）" />
                                 <ComboBox x:Name="ModelSelect" ItemsSource="{Binding Models}" SelectedValuePath="Id"
-                                          SelectedValue="{Binding SelectedModel}" DisplayMemberPath="Name"
+                                          SelectedValue="{Binding SelectedModel}" DisplayMemberPath="DisplayName"
                                           FontSize="12" Foreground="{DynamicResource TextSecondary}"
-                                          Background="Transparent" BorderThickness="0" MaxWidth="180"
-                                          VerticalAlignment="Center" HorizontalAlignment="Left" />
+                                          Background="Transparent" BorderThickness="0" MaxWidth="240"
+                                          VerticalAlignment="Center" HorizontalAlignment="Left"
+                                          ToolTip="切换已启用的模型配置" />
                             </DockPanel>
                         </StackPanel>
                     </Border>
@@ -1623,6 +1722,19 @@
                                         <StackPanel>
                                             <TextBlock Text="{Binding Name}" FontSize="12.5" Foreground="{DynamicResource TextPrimary}" />
                                             <TextBlock Text="{Binding Description}" FontSize="10.5" Foreground="{DynamicResource TextSecondary}" />
+                                            <TextBlock Text="{Binding ErrorDetail}" FontSize="10.5" Foreground="{DynamicResource Danger}"
+                                                       TextWrapping="Wrap" Margin="0,2,0,0">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Visibility" Value="Collapsed" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding HasError}" Value="True">
+                                                                <Setter Property="Visibility" Value="Visible" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
                                         </StackPanel>
                                     </DockPanel>
                                 </Border>
@@ -1722,6 +1834,30 @@
                 </TabItem>
             </TabControl>
         </Border>
+
+        <Popup x:Name="ImagePreviewPopup" Placement="Center" StaysOpen="True"
+               PlacementTarget="{Binding RelativeSource={RelativeSource AncestorType=Window}}"
+               AllowsTransparency="True" Width="900" Height="700" Focusable="False">
+            <Border Background="#E6101012" BorderBrush="{DynamicResource BorderL2}" BorderThickness="1"
+                    CornerRadius="16" Padding="20">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+                        <Button DockPanel.Dock="Right" Width="30" Height="30" Padding="0" Click="CloseImagePreview_Click"
+                                Background="Transparent" BorderThickness="0" Foreground="{DynamicResource TextSecondary}"
+                                Cursor="Hand" ToolTip="关闭预览"
+                                AutomationProperties.AutomationId="CloseImagePreviewBtn">
+                            <Path Data="{StaticResource CapCloseGeo}"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.4" Width="11" Height="11" Stretch="Uniform" />
+                        </Button>
+                        <TextBlock x:Name="ImagePreviewTitle" Text="图片预览" FontSize="14" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" MaxWidth="760" />
+                    </DockPanel>
+                    <Image x:Name="ImagePreviewImage" Stretch="Uniform" MaxWidth="850" MaxHeight="610" />
+                </DockPanel>
+            </Border>
+        </Popup>
 
         <!-- ===== toasts ===== -->
         <ItemsControl Grid.Column="1" ItemsSource="{Binding Toasts}"

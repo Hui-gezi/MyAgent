@@ -1,4 +1,4 @@
-﻿namespace MyAgent.Mcp;
+namespace MyAgent.Mcp;
 
 /// <summary>Error vocabulary mirrors the harness mcp-client bridge: callers must be able
 /// to tell "the request was never sent" from "it was sent but the outcome is unknown".</summary>

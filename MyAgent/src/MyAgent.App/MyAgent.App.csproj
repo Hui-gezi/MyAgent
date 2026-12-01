@@ -21,6 +21,7 @@
     <ProjectReference Include="..\MyAgent.Permissions\MyAgent.Permissions.csproj" />
     <ProjectReference Include="..\MyAgent.Skills\MyAgent.Skills.csproj" />
     <ProjectReference Include="..\MyAgent.Mcp\MyAgent.Mcp.csproj" />
+    <ProjectReference Include="..\MyAgent.Memory\MyAgent.Memory.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

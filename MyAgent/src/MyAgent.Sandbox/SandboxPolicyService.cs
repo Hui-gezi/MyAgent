@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using MyAgent.Core;
 
 namespace MyAgent.Sandbox;

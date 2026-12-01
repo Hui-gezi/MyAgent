@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using MyAgent.Core;
 
@@ -431,15 +431,12 @@ public sealed class AclSandbox : IDisposable
     /// </summary>
     private IntPtr BuildEnvironmentBlock()
     {
-        var entries = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
-            entries[(string)entry.Key] = entry.Value?.ToString() ?? "";
+        var entries = ShellEnvironment.CreateEnvironment();
         if (TempDir is not null)
         {
             entries["TEMP"] = TempDir;
             entries["TMP"] = TempDir;
         }
-        ShellEnvironment.ApplyBuildHygiene(entries);
         var sb = new StringBuilder();
         foreach (var (key, value) in entries)
         {

@@ -1,4 +1,4 @@
-﻿// 数据目录迁移冒烟测试：dotnet run --project Test/DataHomeMigration.Smoke
+// 数据目录迁移冒烟测试：dotnet run --project Test/DataHomeMigration.Smoke
 using System.Text.Json;
 using MyAgent.App;
 using MyAgent.Schedule;

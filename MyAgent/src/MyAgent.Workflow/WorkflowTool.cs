@@ -73,14 +73,14 @@ public sealed class WorkflowTool(WorkflowService workflows, JobRegistry jobs) : 
             if (script.Length == 0) return ToolResult.Error("script is required.", "INVALID_ARGUMENT");
             var input = args.TryGetProperty("args", out var a) ? a : JsonDocument.Parse("{}").RootElement;
             var background = args.TryGetProperty("run_in_background", out var b) && b.ValueKind == JsonValueKind.True;
+            var runId = $"wf_{Guid.NewGuid():N}";
 
             if (background)
             {
-                var runId = $"wf_{Guid.NewGuid():N}";
                 var entry = jobs.Start("workflow", meta.Name, context.Session.Id, async (handle, ct) =>
                 {
                     var result = await workflows.RunAsync(context.Session, meta, script, input,
-                        log: msg => handle.Append(msg + "\n", "log"), cancellationToken: ct);
+                        log: msg => handle.Append(msg + "\n", "log"), cancellationToken: ct, runId: runId);
                     return new JobOutcome(
                         result.StopReason == WorkflowStopReason.Completed ? "completed" : "failed",
                         result.Error,
@@ -95,7 +95,7 @@ public sealed class WorkflowTool(WorkflowService workflows, JobRegistry jobs) : 
             var outcome = await workflows.RunAsync(context.Session, meta, script, input,
                 log: msg => context.Session.Append(SessionEventTypes.WorkflowLog,
                     new { name = meta.Name, message = msg }),
-                cancellationToken: cancellationToken);
+                cancellationToken: cancellationToken, runId: runId);
 
             if (outcome.StopReason != WorkflowStopReason.Completed)
                 return ToolResult.Error(
@@ -105,7 +105,7 @@ public sealed class WorkflowTool(WorkflowService workflows, JobRegistry jobs) : 
             return new ToolResult(JsonSerializer.Serialize(new
             {
                 kind = "foreground",
-                runId = "",
+                runId,
                 agentsStarted = outcome.AgentsStarted,
                 result = outcome.Value,
             }, Session.JsonOptions));

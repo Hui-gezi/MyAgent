@@ -1,4 +1,4 @@
-﻿using System.Windows;
+using System.Windows;
 using System.Windows.Media;
 using MyAgent.Core;
 using MyAgent.Llm;

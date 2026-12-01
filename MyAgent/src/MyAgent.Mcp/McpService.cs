@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
 
@@ -77,7 +77,7 @@ public sealed class McpService : IAsyncDisposable
     public async Task ReloadAsync(IReadOnlyList<McpServerConfig> configs)
     {
         McpServerConfig.ValidateAll(configs);
-        if (!await EnterAsync()) return; // shutting down: the queue was disposed under us
+        await EnterAsync();
         try
         {
             lock (_gate)
@@ -86,28 +86,30 @@ public sealed class McpService : IAsyncDisposable
             }
 
             var wanted = configs.Where(c => c.Enabled).ToDictionary(c => c.Name, c => c, StringComparer.Ordinal);
-            List<McpConnection> toDispose = [];
-            List<McpConnection> toStart = [];
+            List<McpConnection> toDispose;
 
             lock (_gate)
             {
-                // Remove or rebuild entries whose identity changed.
-                foreach (var (name, connection) in _connections.ToList())
+                toDispose = _connections
+                    .Where(entry => !wanted.TryGetValue(entry.Key, out var config) ||
+                        _identities[entry.Key] != config.IdentityJson())
+                    .Select(entry => entry.Value)
+                    .ToList();
+            }
+
+            // Keep the previous fleet visible until every replaced generation has
+            // finished cleanup; a failed cleanup must not expose a partial mount.
+            foreach (var connection in toDispose)
+                await connection.DisposeAsync();
+
+            List<McpConnection> toStart = [];
+            lock (_gate)
+            {
+                foreach (var connection in toDispose)
                 {
-                    if (!wanted.TryGetValue(name, out var config))
-                    {
-                        _connections.Remove(name);
-                        _identities.Remove(name);
-                        toDispose.Add(connection);
-                    }
-                    else if (_identities[name] != config.IdentityJson())
-                    {
-                        _connections.Remove(name);
-                        _identities.Remove(name);
-                        toDispose.Add(connection);
-                    }
+                    _connections.Remove(connection.Config.Name);
+                    _identities.Remove(connection.Config.Name);
                 }
-                // Mount new enabled entries.
                 foreach (var (name, config) in wanted)
                 {
                     if (_connections.ContainsKey(name)) continue;
@@ -119,14 +121,9 @@ public sealed class McpService : IAsyncDisposable
                 }
             }
 
-            // Old connections must finish cleanup before replacements start (harness rule).
-            foreach (var connection in toDispose)
-                await connection.DisposeAsync();
             foreach (var connection in toStart)
                 connection.Start();
 
-            // R2 fix: publish the config list only AFTER reconciliation completed — if a
-            // dispose threw midway, Configs must still describe the connections that exist.
             lock (_gate)
             {
                 _configs.Clear();
@@ -143,11 +140,15 @@ public sealed class McpService : IAsyncDisposable
     /// <summary>Manual restart of one server (resets its reconnect budget).</summary>
     public async Task RestartAsync(string name)
     {
-        if (!await EnterAsync()) return;
+        await EnterAsync();
         try
         {
             McpConnection? connection;
-            lock (_gate) connection = _connections.GetValueOrDefault(name);
+            lock (_gate)
+            {
+                if (_disposed) return;
+                connection = _connections.GetValueOrDefault(name);
+            }
             connection?.Restart();
         }
         finally
@@ -156,30 +157,9 @@ public sealed class McpService : IAsyncDisposable
         }
     }
 
-    /// <summary>Serializes lifecycle operations. False once the service is disposed — without
-    /// this guard a reload racing shutdown throws ObjectDisposedException out of a void caller.</summary>
-    private async Task<bool> EnterAsync()
-    {
-        try
-        {
-            await _opQueue.WaitAsync();
-            return true;
-        }
-        catch (ObjectDisposedException)
-        {
-            return false;
-        }
-    }
+    private Task EnterAsync() => _opQueue.WaitAsync();
 
-    private void Exit()
-    {
-        try
-        {
-            _opQueue.Release();
-        }
-        catch (ObjectDisposedException) { }
-        catch (SemaphoreFullException) { }
-    }
+    private void Exit() => _opQueue.Release();
 
     /// <summary>Probe any entry (even disabled ones) without touching live connections.</summary>
     public static Task<McpProbeResult> ProbeAsync(McpServerConfig config, CancellationToken ct = default)
@@ -214,6 +194,7 @@ public sealed class McpService : IAsyncDisposable
                     error = connection?.Error,
                     exhausted = connection?.Exhausted ?? false,
                     serverTitle = connection?.ServerTitle ?? "",
+                    protocolVersion = connection?.ProtocolVersion ?? "",
                     toolCount = connection?.Tools.Count ?? 0,
                     supportsResources = connection?.SupportsResources ?? false,
                     tools = (connection?.Tools ?? []).Select(t => new
@@ -271,22 +252,29 @@ public sealed class McpService : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        List<McpConnection> connections;
-        lock (_gate)
+        await EnterAsync();
+        try
         {
-            if (_disposed) return;
-            _disposed = true;
-            connections = _connections.Values.ToList();
-            _connections.Clear();
-            _identities.Clear();
+            List<McpConnection> connections;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                connections = _connections.Values.ToList();
+                _connections.Clear();
+                _identities.Clear();
+            }
+            foreach (var connection in connections)
+            {
+                // Detach before disposing: a late status publish must not reach a subsystem
+                // that is already tearing down.
+                connection.Changed -= OnConnectionChanged;
+                await connection.DisposeAsync();
+            }
         }
-        foreach (var connection in connections)
+        finally
         {
-            // Detach before disposing: a late status publish must not reach a subsystem
-            // that is already tearing down.
-            connection.Changed -= OnConnectionChanged;
-            await connection.DisposeAsync();
+            Exit();
         }
-        _opQueue.Dispose();
     }
 }

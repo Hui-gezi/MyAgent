@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace MyAgent.App;
@@ -59,19 +59,28 @@ public static class DataHomeMigration
         }
 
         var changed = false;
+        var pendingResolved = false;
         foreach (var source in candidates)
         {
-            if (string.IsNullOrEmpty(source) || SamePath(source, target) || !Directory.Exists(source))
+            if (string.IsNullOrEmpty(source)) continue;
+            if (SamePath(source, target))
+            {
+                if (!string.IsNullOrEmpty(pending)) pendingResolved = true;
                 continue;
+            }
+            if (!Directory.Exists(source)) continue;
             var normalized = Normalize(source);
-            if (merged.Contains(normalized)) continue;
-            MergeInto(source, target);
-            merged.Add(normalized);
-            changed = true;
+            if (!merged.Contains(normalized))
+            {
+                MergeInto(source, target);
+                merged.Add(normalized);
+                changed = true;
+            }
+            if (!string.IsNullOrEmpty(pending)) pendingResolved = true;
         }
 
         if (changed) WriteMarker(markerPath, merged);
-        if (!string.IsNullOrEmpty(pending))
+        if (!string.IsNullOrEmpty(pending) && pendingResolved)
             settings.Update(JsonSerializer.SerializeToElement(new { dataHomeMigrateFrom = "" }));
     }
 
@@ -80,8 +89,24 @@ public static class DataHomeMigration
     {
         Directory.CreateDirectory(target);
         MergeSessions(Path.Combine(source, "sessions"), Path.Combine(target, "sessions"));
+        MergeAttachments(Path.Combine(source, "attachments"), Path.Combine(target, "attachments"));
         MergeSchedules(Path.Combine(source, "schedules.json"), Path.Combine(target, "schedules.json"));
         MergeLogs(Path.Combine(source, "logs"), Path.Combine(target, "logs"));
+    }
+
+    private static void MergeAttachments(string source, string target)
+    {
+        if (!Directory.Exists(source)) return;
+        foreach (var srcFile in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(source, srcFile);
+            var dstFile = Path.Combine(target, relative);
+            if (File.Exists(dstFile) &&
+                File.GetLastWriteTimeUtc(dstFile) >= File.GetLastWriteTimeUtc(srcFile))
+                continue;
+            Directory.CreateDirectory(Path.GetDirectoryName(dstFile)!);
+            File.Copy(srcFile, dstFile, overwrite: true);
+        }
     }
 
     private static void MergeSessions(string source, string target)

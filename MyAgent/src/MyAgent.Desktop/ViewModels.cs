@@ -1,9 +1,11 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using MyAgent.App;
 using MyAgent.Approval;
@@ -37,7 +39,11 @@ public abstract class ChatItem : ViewModelBase;
 public sealed class UserItem : ChatItem
 {
     public required string Text { get; init; }
+    public IReadOnlyList<ChatImageVm> Images { get; init; } = [];
 }
+
+public sealed record ChatImageVm(string? Path, string Name, int Width, int Height, bool IsMissing = false,
+    ImageSource? Preview = null);
 
 public sealed class CompactionItem : ChatItem;
 
@@ -375,6 +381,9 @@ public sealed class AgentRowVm : ViewModelBase
     public required string Name { get; init; }
     public required string Status { get; init; }
     public required string Description { get; init; }
+    /// <summary>Settle failure detail ("error: …" / "timeout: …"); empty for healthy rows.</summary>
+    public string ErrorDetail { get; init; } = "";
+    public bool HasError => ErrorDetail.Length > 0;
 }
 
 /// <summary>One MCP server row in the right-side "MCP" tab (read-only status view;
@@ -440,7 +449,9 @@ public sealed class ModelOptionVm
 {
     public required string Id { get; init; }
     public required string Name { get; init; }
-    public override string ToString() => Name;
+    public string Model { get; init; } = "";
+    public string DisplayName => string.IsNullOrEmpty(Model) ? Name : $"{Name} · {Model}";
+    public override string ToString() => DisplayName;
 }
 
 /* ===== chat view model ===== */
@@ -453,6 +464,7 @@ public sealed class ChatViewModel : ViewModelBase
     private AssistantItem? _live;
     private ProcessGroupItem? _liveGroup;
     private readonly Dictionary<int, ToolItem> _liveTools = [];
+    private readonly Func<ImageAttachmentRef, string>? _imagePath;
 
     public ObservableCollection<ChatItem> Items { get; } = [];
     public ObservableCollection<TodoVm> Todos { get; } = [];
@@ -487,8 +499,9 @@ public sealed class ChatViewModel : ViewModelBase
         Raise(nameof(HasCurrentTodo));
     }
 
-    public ChatViewModel()
+    public ChatViewModel(Func<ImageAttachmentRef, string>? imagePath = null)
     {
+        _imagePath = imagePath;
         Items.CollectionChanged += (_, _) => Raise(nameof(IsEmpty));
         Todos.CollectionChanged += (_, _) => RaiseTodoSummary();
     }
@@ -525,6 +538,25 @@ public sealed class ChatViewModel : ViewModelBase
         var fresh = new ProcessGroupItem();
         Items.Add(fresh);
         return fresh;
+    }
+
+    private static ImageSource? LoadImagePreview(string path)
+    {
+        try
+        {
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.DecodePixelWidth = 180;
+            bitmap.UriSource = new Uri(path);
+            bitmap.EndInit();
+            bitmap.Freeze();
+            return bitmap;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or FileFormatException)
+        {
+            return null;
+        }
     }
 
     public void Fold(SessionEvent evt)
@@ -572,9 +604,29 @@ public sealed class ChatViewModel : ViewModelBase
                 if (data.TryGetProperty("source", out var src) && Session.IsNoticeSource(src.GetString()))
                     break;
                 var text = data.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
-                Items.Add(new UserItem { Text = text });
-                if (Title == "New Session" && text.Length > 0)
-                    Title = text.Length > 60 ? text[..60] + "…" : text;
+                var images = new List<ChatImageVm>();
+                if (data.TryGetProperty("images", out var imageData) && imageData.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var image in imageData.Deserialize<List<ImageAttachmentRef>>(Session.JsonOptions) ?? [])
+                    {
+                        try
+                        {
+                            var path = _imagePath?.Invoke(image);
+                            var preview = path is null ? null : LoadImagePreview(path);
+                            images.Add(new ChatImageVm(path, image.Name ?? "图片", image.Width, image.Height,
+                                path is null, preview));
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            images.Add(new ChatImageVm(null, image.Name ?? "图片", image.Width, image.Height, true));
+                        }
+                    }
+                }
+                Items.Add(new UserItem { Text = text, Images = images });
+                if (Title == "New Session" && (text.Length > 0 || images.Count > 0))
+                    Title = text.Length > 0
+                        ? text.Length > 60 ? text[..60] + "…" : text
+                        : images.Count == 1 ? images[0].Name : $"{images.Count} 张图片";
                 break;
             }
             case SessionEventTypes.AssistantMessage:
@@ -624,6 +676,15 @@ public sealed class ChatViewModel : ViewModelBase
             case SessionEventTypes.Compaction:
                 Items.Add(new CompactionItem());
                 break;
+            case SessionEventTypes.AgentError:
+            {
+                // The only error surface: a red card folded from the durable log, so it is
+                // also recreated by LoadSnapshot when the session is reopened.
+                var message = data.TryGetProperty("message", out var m) ? m.GetString() : null;
+                if (!string.IsNullOrEmpty(message))
+                    Items.Add(new ErrorItem { Text = message });
+                break;
+            }
             case SessionEventTypes.TodoUpdate:
             {
                 Todos.Clear();
@@ -880,6 +941,9 @@ public sealed class MainViewModel : ViewModelBase
 
     /// <summary>进程级 MCP 服务器编队（设置页管理 + 右侧页签状态视图共用）。</summary>
     public MyAgent.Mcp.McpService Mcp => _manager.Mcp;
+    public MyAgent.Memory.MemoryStore Memory => _manager.Memory;
+    /// <summary>Workspace the memory settings page describes (project memory is per-workspace).</summary>
+    public string CurrentMemoryCwd => CurrentChat?.Cwd ?? Environment.CurrentDirectory;
 
     /* ===== skills ===== */
 
@@ -927,8 +991,8 @@ public sealed class MainViewModel : ViewModelBase
         get => _selectedModel;
         set
         {
-            if (Set(ref _selectedModel, value) && value is not null && value != _settings.Current.Model)
-                UpdateSettings(new { model = value });
+            if (Set(ref _selectedModel, value) && value is not null && value != _settings.Current.Provider)
+                UpdateSettings(new { provider = value });
         }
     }
 
@@ -1105,6 +1169,25 @@ public sealed class MainViewModel : ViewModelBase
     {
         SelectedWorkspace = workspace;
         RefreshPicker();
+
+        // A brand-new blank session carries setup events but no conversation. Switching the
+        // workspace should MOVE that session (same id, same input draft), not spawn a second
+        // empty one. Sessions with content keep their own workspace: their history, tool
+        // results and relative paths all describe the old cwd, so relocating them would lie.
+        if (CurrentId is { } id &&
+            _manager.Get(id) is { } live &&
+            !live.Agent.IsRunning &&
+            !string.Equals(live.Session.Cwd, workspace.Path, StringComparison.OrdinalIgnoreCase) &&
+            _store.IsBlank(id) &&
+            _manager.MoveSession(id, workspace.Path))
+        {
+            if (CurrentChat is not null) CurrentChat.Cwd = workspace.Path;
+            RefreshSessions();
+            foreach (var row in Sessions.SelectMany(g => g.Children))
+                row.IsActive = row.Id == CurrentId;
+            LoadFileTree("");
+            return;
+        }
         NewSession(workspace.Path);
     }
 
@@ -1117,15 +1200,9 @@ public sealed class MainViewModel : ViewModelBase
 
     private void OnSessionEvent(string sid, SessionEvent evt)
     {
-        if (evt.Type == "agent/error")
-        {
-            var message = evt.Data.TryGetProperty("message", out var m) ? m.GetString() : "Agent error";
-            Toast(message ?? "Agent error", true);
-            // Keep the failure visible in the transcript too — a toast alone disappears
-            // and the user is left with a silently stopped conversation.
-            if (sid == CurrentId) CurrentChat?.Items.Add(new ErrorItem { Text = message ?? "Agent error" });
-            return;
-        }
+        // agent/error is a durable session event now: it reaches ChatViewModel.Fold below
+        // and is rendered as an in-transcript ErrorItem. No toast — the card stays visible
+        // even after switching sessions or restarting, which a 5s toast never did.
         if (evt.Type == "compaction/status")
         {
             var state = evt.Data.TryGetProperty("state", out var st) ? st.GetString() : null;
@@ -1225,7 +1302,7 @@ public sealed class MainViewModel : ViewModelBase
         var live = _manager.Ensure(id);
         CurrentId = id;
         Raise(nameof(HasCurrentSession));
-        var chat = new ChatViewModel();
+        var chat = new ChatViewModel(GetImagePath);
         chat.LoadSnapshot(live.Session.Events, live.Agent.IsRunning, live.Session.Title, live.Session.Cwd);
         CurrentChat = chat;
         SelectedWorkspace = Workspaces.FirstOrDefault(w => string.Equals(w.Path, chat.Cwd, StringComparison.OrdinalIgnoreCase));
@@ -1248,7 +1325,7 @@ public sealed class MainViewModel : ViewModelBase
             var blank = _store.ListSessions()
                 .Where(s => !s.Archived && string.Equals(s.Cwd, target, StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(s => s.UpdatedAt)
-                .FirstOrDefault(s => _store.OpenSession(s.Id) is { Events.Count: 0 });
+                .FirstOrDefault(s => _store.IsBlank(s.Id));
             if (blank is not null)
             {
                 RefreshSessions();
@@ -1292,9 +1369,9 @@ public sealed class MainViewModel : ViewModelBase
         RefreshSessions();
     }
 
-    public void DeleteSession(string id)
+    public async Task DeleteSession(string id)
     {
-        _manager.Remove(id);
+        await _manager.RemoveAsync(id);
         if (id == CurrentId)
         {
             CurrentId = null;
@@ -1315,9 +1392,16 @@ public sealed class MainViewModel : ViewModelBase
         RefreshSessions();
     }
 
-    public void Send(string text)
+    public void Send(string text, IReadOnlyList<ImageAttachmentRef>? images = null)
     {
-        if (string.IsNullOrWhiteSpace(text)) return;
+        if (string.IsNullOrWhiteSpace(text) && images is not { Count: > 0 }) return;
+        string? manualSkill = null;
+        if (MyAgent.Skills.SkillSlash.Parse(text) is { } parsed)
+        {
+            var skill = _manager.Skills.Get(parsed.Name);
+            if (skill is not null && !_settings.Current.DisabledSkills.Contains(skill.Name, StringComparer.OrdinalIgnoreCase))
+                manualSkill = skill.Name;
+        }
         // /技能名 手动触发：展开为明确的加载指令（界面显示展开文本）。
         // 未匹配 / 被禁用 / 非行首命令 → 原样发送，不吞用户消息。
         text = MyAgent.Skills.SkillSlash.Expand(text, _manager.Skills, _settings.Current.DisabledSkills) ?? text;
@@ -1327,8 +1411,15 @@ public sealed class MainViewModel : ViewModelBase
             RefreshSessions();
             SelectSession(live.Session.Id);
         }
-        _manager.Ensure(CurrentId!).Agent.Followup(text);
+        if (manualSkill is not null)
+            _manager.SkillActivations.AllowManualInvocation(CurrentId!, manualSkill);
+        _manager.Ensure(CurrentId!).Agent.Followup(text, images: images);
     }
+
+    public ImageAttachmentRef SaveImage(byte[] bytes, string mediaType, int width, int height, string? name = null) =>
+        _manager.Attachments.Save(bytes, mediaType, width, height, name);
+
+    public string GetImagePath(ImageAttachmentRef image) => _manager.Attachments.GetPath(image);
 
     public void Cancel() => _manager.Get(CurrentId ?? "")?.Agent.Cancel();
 
@@ -1354,37 +1445,26 @@ public sealed class MainViewModel : ViewModelBase
     }
 
     private void UpdateProviderMeta() =>
-        ComposerStats.ProviderMeta = $"{_settings.Current.Provider} · {_settings.Current.Model}";
+        ComposerStats.ProviderMeta = $"{_settings.Current.ActiveName} · {_settings.Current.Model}";
 
     public void RefreshCatalog()
     {
         Models.Clear();
         var current = _settings.Current;
-        if (current.ModelCatalogProvider == current.Provider && current.ModelCatalog.Count > 0)
+        foreach (var id in current.EnabledProviders)
         {
-            foreach (var id in current.ModelCatalog)
-                Models.Add(new ModelOptionVm { Id = id, Name = id });
-        }
-        else
-        {
-            switch (current.Provider)
+            var profile = current.GetProviderProfile(id);
+            if (profile is null) continue;
+            Models.Add(new ModelOptionVm
             {
-                case "openai-compat":
-                    Models.Add(new ModelOptionVm { Id = "deepseek-chat", Name = "Chat" });
-                    Models.Add(new ModelOptionVm { Id = "deepseek-reasoner", Name = "Reasoner" });
-                    break;
-                case "mock":
-                    Models.Add(new ModelOptionVm { Id = "mock", Name = "Mock (keyless demo)" });
-                    break;
-                default:
-                    Models.Add(new ModelOptionVm { Id = MyAgent.Llm.ModelIds.Flash, Name = "Flash" });
-                    Models.Add(new ModelOptionVm { Id = MyAgent.Llm.ModelIds.V4Pro, Name = "V4 Pro" });
-                    break;
-            }
+                Id = id,
+                Name = profile.Name,
+                Model = profile.Model,
+            });
         }
-        if (current.Provider != "mock" && !Models.Any(m => m.Id == current.Model))
-            Models.Add(new ModelOptionVm { Id = current.Model, Name = current.Model });
-        _selectedModel = Models.FirstOrDefault(m => m.Id == current.Model)?.Id ?? Models.FirstOrDefault()?.Id;
+        _selectedModel = Models.Any(model => model.Id == current.Provider)
+            ? current.Provider
+            : Models.FirstOrDefault()?.Id;
         Raise(nameof(SelectedModel));
     }
 
@@ -1476,16 +1556,20 @@ public sealed class MainViewModel : ViewModelBase
         LatestPlanText = latestPlan;
         LatestPlanStatus = latestStatus;
 
+        IsTeamEnabled = _manager.Teams.IsEnabled(session);
         TeamTasks.Clear();
-        foreach (var task in _manager.Teams.List(session, limit: 100))
-            TeamTasks.Add(new TeamTaskRowVm
-            {
-                Id = task.Task.Id,
-                Subject = task.Task.Subject,
-                Status = MyAgent.Team.TeamJson.StatusName(task.Task.Status),
-                Ready = task.Ready,
-                Owner = task.Task.OwnerName ?? "",
-            });
+        if (IsTeamEnabled)
+        {
+            foreach (var task in _manager.Teams.List(session, limit: 100))
+                TeamTasks.Add(new TeamTaskRowVm
+                {
+                    Id = task.Task.Id,
+                    Subject = task.Task.Subject,
+                    Status = MyAgent.Team.TeamJson.StatusName(task.Task.Status),
+                    Ready = task.Ready,
+                    Owner = task.Task.OwnerName ?? "",
+                });
+        }
 
         Schedules.Clear();
         foreach (var s in _manager.Schedules.List(limit: 100))
@@ -1498,8 +1582,6 @@ public sealed class MainViewModel : ViewModelBase
                 Status = MyAgent.Schedule.ScheduleJson.StatusName(s.Status),
             });
 
-        IsTeamEnabled = _manager.Teams.IsEnabled(session);
-
         JobList.Clear();
         foreach (var job in _manager.Jobs.List(CurrentId))
             JobList.Add(new JobRowVm
@@ -1509,12 +1591,25 @@ public sealed class MainViewModel : ViewModelBase
 
         Agents.Clear();
         Agents.Add(new AgentRowVm { Name = "lead", Status = "root", Description = "根代理" });
+        // Settled members: stop reason / failure detail come from the durable SubagentEnd log.
+        var lastEnds = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var evt in session.Events)
+        {
+            if (evt.Type != SessionEventTypes.SubagentEnd) continue;
+            if (evt.Data.TryGetProperty("childId", out var cid) && cid.GetString() is { } id)
+                lastEnds[id] = evt.Data;
+        }
         foreach (var member in _manager.Subagents.ListDescendants(session))
         {
             var act = _manager.Subagents.Find(member.ChildId);
+            string? error = act?.LastError;
+            if (act is null && lastEnds.TryGetValue(member.ChildId, out var end))
+                error = end.TryGetProperty("error", out var er) && er.ValueKind == JsonValueKind.String
+                    ? er.GetString() : null;
             Agents.Add(new AgentRowVm
             {
                 Name = member.Name, Status = act?.Status ?? "inactive", Description = member.Label,
+                ErrorDetail = error ?? "",
             });
         }
 

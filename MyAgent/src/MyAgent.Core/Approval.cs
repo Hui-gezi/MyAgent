@@ -1,4 +1,4 @@
-﻿namespace MyAgent.Core;
+namespace MyAgent.Core;
 
 /// <summary>
 /// Closed approval outcomes (mirrors dsh-user-approval ApprovalOutcome): a one-shot grant,

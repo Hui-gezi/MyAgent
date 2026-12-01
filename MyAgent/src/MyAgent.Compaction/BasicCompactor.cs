@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
 using MyAgent.Llm;
@@ -129,6 +129,7 @@ public sealed class BasicCompactor(ILlmProvider provider, string model, int cont
         messages.Sum(m => m.Blocks.Sum(b => b switch
         {
             TextBlock t => EstimateTextTokens(t.Text),
+            ImageBlock => 1024,
             ThinkingBlock th => EstimateTextTokens(th.Text),
             ToolUseBlock tu => EstimateTextTokens(tu.Input.GetRawText()) + tu.Name.Length,
             ToolResultBlock tr => EstimateTextTokens(tr.Content),
@@ -175,6 +176,11 @@ public sealed class BasicCompactor(ILlmProvider provider, string model, int cont
             {
                 case SessionEventTypes.UserMessage:
                     lines.Add($"[user] {evt.Data.GetProperty("text").GetString()}");
+                    if (evt.Data.TryGetProperty("images", out var images) && images.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var image in images.Deserialize<List<ImageAttachmentRef>>(Session.JsonOptions) ?? [])
+                            lines.Add($"[user image] {image.Name ?? "image"} ({image.MediaType}, {image.Width}x{image.Height}, ref {image.Id[..Math.Min(8, image.Id.Length)]})");
+                    }
                     break;
                 case SessionEventTypes.AssistantMessage:
                     var data = evt.Data.Deserialize<AssistantMessageData>(Session.JsonOptions)!;

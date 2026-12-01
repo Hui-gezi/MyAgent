@@ -1,14 +1,30 @@
-﻿namespace MyAgent.Sandbox;
+namespace MyAgent.Sandbox;
 
 /// <summary>
 /// Environment hygiene shared by every shell execution path (confined and unconfined).
-/// Long agent sessions run dozens of `dotnet build` calls; by default each leaves MSBuild
-/// worker nodes and the Roslyn compiler server alive for ~15 minutes ("node reuse"), so
-/// the process list fills with lingering dotnet.exe instances holding hundreds of MB each.
-/// Disabling reuse makes every build clean up its own workers when it exits.
+/// Host credentials and MYAGENT_* runtime facts are never forwarded implicitly.
 /// </summary>
 public static class ShellEnvironment
 {
+    public static bool IsSensitiveName(string name) =>
+        name.Contains("KEY", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("PASSWORD", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("SECRET", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("TOKEN", StringComparison.OrdinalIgnoreCase) ||
+        name.StartsWith("MYAGENT_", StringComparison.OrdinalIgnoreCase);
+
+    public static SortedDictionary<string, string> CreateEnvironment()
+    {
+        var entries = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        {
+            var key = (string)entry.Key;
+            if (!IsSensitiveName(key)) entries[key] = entry.Value?.ToString() ?? "";
+        }
+        ApplyBuildHygiene(entries);
+        return entries;
+    }
+
     public static void ApplyBuildHygiene(IDictionary<string, string> entries)
     {
         // MSBuild: exit worker nodes when the build finishes instead of parking them.

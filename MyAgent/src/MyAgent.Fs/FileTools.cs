@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
 using MyAgent.Sandbox;
@@ -7,6 +7,10 @@ namespace MyAgent.Fs;
 
 internal static class FsSchema
 {
+    // write/edit share one mutation gate: parallel tool calls must not interleave a
+    // read-modify-write or let two whole-file writes publish in an undefined order.
+    internal static readonly SemaphoreSlim MutationGate = new(1, 1);
+
     public static JsonElement Parse(string json) => JsonDocument.Parse(json).RootElement;
 
     public static string ResolvePath(ToolContext context, string path) =>
@@ -194,29 +198,34 @@ public sealed class WriteTool : ITool
 
     public async Task<ToolResult> ExecuteAsync(JsonElement args, ToolContext context, CancellationToken cancellationToken)
     {
-        var path = FsSchema.ResolvePath(context, FsSchema.GetString(args, "file_path"));
+        var requestedPath = FsSchema.ResolvePath(context, FsSchema.GetString(args, "file_path"));
         var content = FsSchema.GetString(args, "content");
 
-        // Resolve the per-call policy (an approved escalation is a wider one-shot grant),
-        // then fence the target BEFORE touching the filesystem.
+        SandboxExecutionPolicy? policy = null;
         if (_sandbox is not null)
-        {
-            var policy = await _sandbox.ResolvePolicyAsync(Name, args, context, cancellationToken);
-            try
-            {
-                FsFence.EnsureWritable(policy, path);
-            }
-            catch (HarnessError ex) when (ex.Code == SandboxErrorCodes.FsDenied)
-            {
-                return _sandbox.MapFsDenial(policy);
-            }
-        }
+            policy = await _sandbox.ResolvePolicyAsync(Name, args, context, cancellationToken);
 
-        var existed = File.Exists(path);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await File.WriteAllTextAsync(path, content, Encoding.UTF8, cancellationToken);
-        var lines = content.Length == 0 ? 0 : content.Split('\n').Length;
-        return new ToolResult($"{(existed ? "Updated" : "Created")} {path} ({lines} lines, {Encoding.UTF8.GetByteCount(content)} bytes).");
+        await FsSchema.MutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            var path = policy is null
+                ? requestedPath
+                : FsFence.ResolveWritablePath(policy, requestedPath);
+            var existed = File.Exists(path);
+            cancellationToken.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            AtomicFile.WriteAllText(path, content, Encoding.UTF8);
+            var lines = content.Length == 0 ? 0 : content.Split('\n').Length;
+            return new ToolResult($"{(existed ? "Updated" : "Created")} {path} ({lines} lines, {Encoding.UTF8.GetByteCount(content)} bytes).");
+        }
+        catch (HarnessError ex) when (ex.Code == SandboxErrorCodes.FsDenied && _sandbox is not null && policy is not null)
+        {
+            return _sandbox.MapFsDenial(policy);
+        }
+        finally
+        {
+            FsSchema.MutationGate.Release();
+        }
     }
 }
 
@@ -254,45 +263,51 @@ public sealed class EditTool : ITool
 
     public async Task<ToolResult> ExecuteAsync(JsonElement args, ToolContext context, CancellationToken cancellationToken)
     {
-        var path = FsSchema.ResolvePath(context, FsSchema.GetString(args, "file_path"));
+        var requestedPath = FsSchema.ResolvePath(context, FsSchema.GetString(args, "file_path"));
         var oldString = FsSchema.GetString(args, "old_string");
         var newString = FsSchema.GetString(args, "new_string");
         var replaceAll = FsSchema.GetBool(args, "replace_all", false);
 
-        if (!File.Exists(path))
-            return ToolResult.Error($"File not found: {path}", "file_not_found");
         if (oldString.Length == 0)
             return ToolResult.Error("old_string must not be empty.", "invalid_args");
         if (oldString == newString)
             return ToolResult.Error("old_string and new_string are identical; nothing to change.", "invalid_args");
 
-        // Resolve the per-call policy (an approved escalation is a wider one-shot grant),
-        // then fence the target BEFORE touching the filesystem.
+        SandboxExecutionPolicy? policy = null;
         if (_sandbox is not null)
+            policy = await _sandbox.ResolvePolicyAsync(Name, args, context, cancellationToken);
+
+        await FsSchema.MutationGate.WaitAsync(cancellationToken);
+        try
         {
-            var policy = await _sandbox.ResolvePolicyAsync(Name, args, context, cancellationToken);
-            try
-            {
-                FsFence.EnsureWritable(policy, path);
-            }
-            catch (HarnessError ex) when (ex.Code == SandboxErrorCodes.FsDenied)
-            {
-                return _sandbox.MapFsDenial(policy);
-            }
+            var path = policy is null
+                ? requestedPath
+                : FsFence.ResolveWritablePath(policy, requestedPath);
+            if (!File.Exists(path))
+                return ToolResult.Error($"File not found: {path}", "file_not_found");
+
+            var content = await File.ReadAllTextAsync(path, Encoding.UTF8, cancellationToken);
+            var occurrences = CountOccurrences(content, oldString);
+            if (occurrences == 0)
+                return ToolResult.Error("old_string was not found in the file. Read the file and copy the exact text.", "no_match");
+            if (occurrences > 1 && !replaceAll)
+                return ToolResult.Error($"old_string matches {occurrences} locations; add context to make it unique or set replace_all.", "ambiguous_match");
+
+            var updated = replaceAll
+                ? content.Replace(oldString, newString, StringComparison.Ordinal)
+                : ReplaceFirst(content, oldString, newString);
+            cancellationToken.ThrowIfCancellationRequested();
+            AtomicFile.WriteAllText(path, updated, Encoding.UTF8);
+            return new ToolResult($"Edited {path}: replaced {(replaceAll ? occurrences : 1)} occurrence(s).");
         }
-
-        var content = await File.ReadAllTextAsync(path, Encoding.UTF8, cancellationToken);
-        var occurrences = CountOccurrences(content, oldString);
-        if (occurrences == 0)
-            return ToolResult.Error("old_string was not found in the file. Read the file and copy the exact text.", "no_match");
-        if (occurrences > 1 && !replaceAll)
-            return ToolResult.Error($"old_string matches {occurrences} locations; add context to make it unique or set replace_all.", "ambiguous_match");
-
-        var updated = replaceAll
-            ? content.Replace(oldString, newString, StringComparison.Ordinal)
-            : ReplaceFirst(content, oldString, newString);
-        await File.WriteAllTextAsync(path, updated, Encoding.UTF8, cancellationToken);
-        return new ToolResult($"Edited {path}: replaced {(replaceAll ? occurrences : 1)} occurrence(s).");
+        catch (HarnessError ex) when (ex.Code == SandboxErrorCodes.FsDenied && _sandbox is not null && policy is not null)
+        {
+            return _sandbox.MapFsDenial(policy);
+        }
+        finally
+        {
+            FsSchema.MutationGate.Release();
+        }
     }
 
     private static int CountOccurrences(string content, string value)

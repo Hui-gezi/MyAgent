@@ -1,4 +1,4 @@
-﻿using MyAgent.Core;
+using MyAgent.Core;
 
 namespace MyAgent.Sandbox;
 
@@ -17,25 +17,47 @@ public static class SandboxRoots
     {
         try
         {
-            var full = Path.GetFullPath(path);
-            // Resolve reparse points/symlinks on the deepest existing ancestor, then re-append the tail.
-            var existing = full;
-            var tail = new List<string>();
-            while (!Directory.Exists(existing) && !File.Exists(existing))
-            {
-                var parent = Path.GetDirectoryName(existing);
-                if (parent is null || parent == existing) return full;
-                tail.Insert(0, Path.GetFileName(existing));
-                existing = parent;
-            }
-            var real = Path.GetFullPath(new DirectoryInfo(existing).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? existing);
-            foreach (var part in tail) real = Path.Combine(real, part);
-            return real;
+            return ResolveLinks(Path.GetFullPath(path), 0);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            return path;
+            return Path.GetFullPath(path);
         }
+    }
+
+    private static string ResolveLinks(string fullPath, int depth)
+    {
+        if (depth > 64)
+            throw new IOException("Too many symbolic links while resolving path.");
+
+        var root = Path.GetPathRoot(fullPath);
+        if (string.IsNullOrEmpty(root)) return fullPath;
+        var remainder = fullPath[root.Length..];
+        var segments = remainder.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar,
+            StringSplitOptions.RemoveEmptyEntries);
+        var current = root;
+
+        for (var i = 0; i < segments.Length; i++)
+        {
+            current = Path.Combine(current, segments[i]);
+            if (!Directory.Exists(current) && !File.Exists(current))
+            {
+                foreach (var tail in segments.Skip(i + 1))
+                    current = Path.Combine(current, tail);
+                break;
+            }
+
+            var link = Directory.Exists(current)
+                ? new DirectoryInfo(current).LinkTarget
+                : new FileInfo(current).LinkTarget;
+            if (link is null) continue;
+
+            var target = Path.IsPathRooted(link)
+                ? link
+                : Path.Combine(Path.GetDirectoryName(current)!, link);
+            current = ResolveLinks(Path.GetFullPath(target), depth + 1);
+        }
+        return Path.GetFullPath(current);
     }
 
     /// <summary>Resolve an extra grant, rejecting missing, non-directory, and symlinked entries.</summary>
@@ -85,21 +107,14 @@ public static class SandboxRoots
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     /// <summary>
-    /// Whether a canonical target is a writable root or lies beneath it (mirrors fs-sandbox containment).
-    /// Lexical fast path first; then walk existing ancestors comparing resolved identity, so Windows
-    /// 8.3 aliases and symlinked ancestors cannot smuggle a write outside the fence.
+    /// Whether a canonical target is a writable root or lies beneath it. The target is
+    /// canonicalized before containment so a junction in any ancestor cannot bypass the fence.
     /// </summary>
     public static bool IsPathUnder(string path, string root)
     {
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        var fullTarget = Path.GetFullPath(path);
-        var fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
-        if (string.Equals(fullTarget, fullRoot, comparison)) return true;
-        if (fullTarget.StartsWith(fullRoot + Path.DirectorySeparatorChar, comparison)) return true;
-
-        // Identity fallback: canonicalize both sides through existing ancestors.
-        var canonicalTarget = CanonicalPath(fullTarget);
-        var canonicalRoot = CanonicalPath(fullRoot);
+        var canonicalTarget = CanonicalPath(path);
+        var canonicalRoot = CanonicalPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         if (string.Equals(canonicalTarget, canonicalRoot, comparison)) return true;
         return canonicalTarget.StartsWith(canonicalRoot + Path.DirectorySeparatorChar, comparison);
     }
@@ -112,15 +127,21 @@ public static class SandboxRoots
 /// </summary>
 public static class FsFence
 {
-    public static void EnsureWritable(SandboxExecutionPolicy policy, string path)
+    /// <summary>Resolve the exact path a mutation must use after checking the current policy.</summary>
+    public static string ResolveWritablePath(SandboxExecutionPolicy policy, string path)
     {
-        if (policy.Mode == SandboxMode.DangerFullAccess) return;
+        var fullPath = Path.GetFullPath(path);
+        if (policy.Mode == SandboxMode.DangerFullAccess) return fullPath;
         if (policy.Mode == SandboxMode.WorkspaceWrite)
         {
+            var target = SandboxRoots.CanonicalPath(fullPath);
             foreach (var root in SandboxRoots.WritableRoots(policy))
-                if (SandboxRoots.IsPathUnder(path, root)) return;
+                if (SandboxRoots.IsPathUnder(target, root)) return target;
         }
         throw new HarnessError(SandboxErrorCodes.FsDenied,
             $"file write to \"{path}\" is denied under {policy.Mode.Wire()} mode");
     }
+
+    public static void EnsureWritable(SandboxExecutionPolicy policy, string path) =>
+        _ = ResolveWritablePath(policy, path);
 }

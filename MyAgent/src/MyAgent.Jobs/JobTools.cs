@@ -6,12 +6,13 @@ namespace MyAgent.Jobs;
 public sealed class JobOutputTool(JobRegistry jobs) : ITool
 {
     public string Name => "job_output";
-    public string Description => "Read a background job's output from a byte cursor. With wait=true, block until it settles or the timeout elapses.";
+    public string Description => "Read retained background job output from a UTF-8 byte offset. With wait=true, block until it settles or the timeout elapses.";
     public JsonElement InputSchema => JsonDocument.Parse("""
         {
           "type": "object",
           "properties": {
             "job_id": { "type": "string" },
+            "from": { "type": "integer", "minimum": 0, "description": "Absolute UTF-8 byte offset; defaults to 0." },
             "wait": { "type": "boolean" },
             "timeout_ms": { "type": "integer" }
           },
@@ -30,10 +31,14 @@ public sealed class JobOutputTool(JobRegistry jobs) : ITool
         var wait = args.TryGetProperty("wait", out var w) && w.ValueKind == JsonValueKind.True;
         var timeout = args.TryGetProperty("timeout_ms", out var t) && t.ValueKind == JsonValueKind.Number
             ? t.GetInt32() : 30_000;
+        if (args.TryGetProperty("from", out var f) &&
+            (f.ValueKind != JsonValueKind.Number || !f.TryGetInt64(out _) || f.GetInt64() < 0))
+            return ToolResult.Error("from must be a non-negative integer byte offset.", "invalid_args");
+        var from = args.TryGetProperty("from", out var offset) ? offset.GetInt64() : 0;
         var entry = jobs.Get(id, context.Session.Id);
         if (entry is null) return ToolResult.Error($"Job '{id}' not found.", "job_not_found");
 
-        if (wait && entry.Status == JobStatus.Running)
+        if (wait && entry.Status is JobStatus.Running or JobStatus.Stopping)
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(Math.Clamp(timeout, 100, 600_000));
@@ -41,7 +46,7 @@ public sealed class JobOutputTool(JobRegistry jobs) : ITool
             catch (OperationCanceledException) { }
         }
 
-        var (chunks, next, lossy) = jobs.ReadAt(id, 0, context.Session.Id);
+        var (chunks, next, lossy) = jobs.ReadAt(id, from, context.Session.Id);
         var text = string.Concat(chunks.Where(c => c.Channel != "log").Select(c => c.Text));
         var rendered = JsonSerializer.Serialize(new
         {

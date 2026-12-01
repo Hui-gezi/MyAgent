@@ -7,14 +7,17 @@ namespace MyAgent.Schedule;
 /// via the host dispatcher. Mirrors dsh-schedule's runtime + jobs pump: one-shot tasks end after
 /// delivery; recurring tasks advance to the next occurrence.
 /// </summary>
-public sealed class ScheduleRunner : IDisposable
+public sealed class ScheduleRunner : IDisposable, IAsyncDisposable
 {
     private static readonly TimeSpan Tick = TimeSpan.FromSeconds(1);
     private readonly ScheduleStore _store;
     private readonly ISessionDispatcher _dispatcher;
     private readonly Timer _timer;
     private readonly HashSet<string> _inFlight = new(StringComparer.Ordinal);
+    private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _gate = new();
+    private int _activeDeliveries;
+    private bool _disposed;
 
     public event Action<string, string>? Delivered;
 
@@ -30,18 +33,25 @@ public sealed class ScheduleRunner : IDisposable
         var now = DateTimeOffset.UtcNow;
         ScheduleRecord[] due;
         lock (_gate)
+        {
+            if (_disposed) return;
             due = _store.List(active: true, limit: 500)
                 .Where(r => r.ScheduledAt <= now && !_inFlight.Contains(r.Id))
                 .ToArray();
+        }
 
         foreach (var record in due)
         {
-            lock (_gate) if (!_inFlight.Add(record.Id)) continue;
+            lock (_gate)
+            {
+                if (_disposed || !_inFlight.Add(record.Id)) continue;
+                _activeDeliveries++;
+            }
             _ = Task.Run(() => DeliverAsync(record, now));
         }
     }
 
-    private async Task DeliverAsync(ScheduleRecord record, DateTimeOffset now)
+    private void DeliverAsync(ScheduleRecord record, DateTimeOffset now)
     {
         try
         {
@@ -75,10 +85,12 @@ public sealed class ScheduleRunner : IDisposable
         }
         finally
         {
-            lock (_gate) _inFlight.Remove(record.Id);
+            lock (_gate)
+            {
+                _inFlight.Remove(record.Id);
+                if (--_activeDeliveries == 0) _drained.TrySetResult();
+            }
         }
-
-        await Task.CompletedTask;
     }
 
     private static bool IsOneShot(string kind) => kind is "after" or "at";
@@ -190,5 +202,21 @@ public sealed class ScheduleRunner : IDisposable
         return set;
     }
 
-    public void Dispose() => _timer.Dispose();
+    public void Dispose()
+    {
+        _timer.Dispose();
+        lock (_gate) _disposed = true;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _timer.Dispose();
+        Task drained;
+        lock (_gate)
+        {
+            _disposed = true;
+            drained = _activeDeliveries == 0 ? Task.CompletedTask : _drained.Task;
+        }
+        await drained;
+    }
 }

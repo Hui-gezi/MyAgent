@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
@@ -93,7 +93,10 @@ public sealed class BashTool : ITool
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
-        // Same build hygiene as the confined path: no lingering MSBuild/Roslyn servers.
+        // Same credential boundary as confined execution, plus build hygiene.
+        foreach (var key in process.StartInfo.Environment.Keys.ToList())
+            if (MyAgent.Sandbox.ShellEnvironment.IsSensitiveName(key))
+                process.StartInfo.Environment.Remove(key);
         var hygiene = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         MyAgent.Sandbox.ShellEnvironment.ApplyBuildHygiene(hygiene);
         foreach (var (key, value) in hygiene)

@@ -234,7 +234,14 @@ dotnet run --project src/MyAgent.Desktop/MyAgent.Desktop.csproj
 - `MYAGENT_HOME`：自定义数据存储根目录。
 - `MYAGENT_API_KEY` / `MYAGENT_BASE_URL`：API 凭据与端点。
 
-在工作目录放置 `AGENTS.md` 或 `CLAUDE.md`，其内容会自动注入系统提示词（上限 32KB，找到第一个即使用）。
+### 静态指令与记忆
+
+两条独立轨道，都只是**上下文**而不是强制策略；真正要阻断操作请用「权限与沙箱」。在 **设置 → 记忆** 中可分别开关、查看目录、打开和清空。
+
+- **静态指令**（人写，注入系统提示词稳定前缀）：用户级 `~/.myagent/AGENTS.md`（跨项目），工作区 `AGENTS.md` / `CLAUDE.md` / `AGENTS.local.md`（后者建议加入 `.gitignore`）。这些文件**叠加生效、全量注入、不截断**，不再"找到第一个即使用"。
+- **记忆**（Agent 在你明确要求时写入，也可手工编辑 Markdown）：`~/.myagent/memory/`（全局）与 `<dataHome>/memory/<工作区>/`（项目级，不写入代码仓库）。`MEMORY.md` 只做索引（硬限 200 行 / 25KB，超限拒绝写入并回滚），正文按主题拆成独立文件；每步只在 `<runtime-context>` 注入索引，需要时由模型用 `read` 按需读取，避免打穿 prompt cache。
+- `memory_write` 工具只接受 `user` / `feedback` / `project` / `reference` 四类，**只记无法从代码推导的内容**（偏好、纠正反馈、决策原因、外部资源位置），并拒绝疑似密钥与凭据。**作用域规则**：跨项目的沟通风格与偏好 → `scope=global`；本项目的决策、踩坑、约定 → `scope=project`；用户没说清楚时先询问，不猜。也可以直接说「记住（全局）：…」。自动提取（会话结束时自动总结）尚未实现。
+- **四个独立开关**（设置 → 记忆）：「记忆行为」分区的全局记忆 / 项目记忆分别控制两级记忆的注入与写入，互不牵连；「静态指令」分区的全局 / 项目静态指令分别控制指令文件。`memoryEnabled` 作为兼容旧配置的总开关保留，有效状态 = 总开关 && 对应分开关。关闭某一级时该作用域不注入任何索引、也不接受写入，但已存的文件仍可在设置页查看或清空。
 
 ---
 
@@ -250,6 +257,7 @@ src/
   MyAgent.Todo/        任务清单
   MyAgent.Session/     会话持久化
   MyAgent.Context/     系统提示词
+  MyAgent.Memory/      静态指令分层 + 两级记忆索引
   MyAgent.Compaction/  上下文压缩
   MyAgent.Subagents/   子 Agent 运行时
   MyAgent.Jobs/        后台任务运行时

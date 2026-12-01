@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 
 namespace MyAgent.Skills;
 
@@ -10,11 +10,46 @@ public sealed class SkillActivationService
     private sealed record Activation(string SkillName, IReadOnlyList<string>? AllowedTools);
 
     private readonly ConcurrentDictionary<string, Activation> _active = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Dictionary<string, int>> _manualInvocations =
+        new(StringComparer.Ordinal);
 
-    public void Activate(string sessionId, SkillDef skill) =>
-        _active[sessionId] = new Activation(skill.Name, skill.AllowedTools);
+    public void Activate(string sessionId, SkillDef skill)
+    {
+        _active.AddOrUpdate(sessionId,
+            new Activation(skill.Name, skill.AllowedTools),
+            (_, current) =>
+            {
+                if (current.AllowedTools is null) return current;
+                if (skill.AllowedTools is null) return current;
+                var allowed = current.AllowedTools
+                    .Intersect(skill.AllowedTools, StringComparer.OrdinalIgnoreCase).ToList();
+                return new Activation($"{current.SkillName}, {skill.Name}", allowed);
+            });
+    }
 
-    public void Clear(string sessionId) => _active.TryRemove(sessionId, out _);
+    public void AllowManualInvocation(string sessionId, string skillName)
+    {
+        var allowed = _manualInvocations.GetOrAdd(sessionId, _ => new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase));
+        lock (allowed) allowed[skillName] = allowed.GetValueOrDefault(skillName) + 1;
+    }
+
+    public bool ConsumeManualInvocation(string sessionId, string skillName)
+    {
+        if (!_manualInvocations.TryGetValue(sessionId, out var allowed)) return false;
+        lock (allowed)
+        {
+            if (!allowed.TryGetValue(skillName, out var count) || count <= 0) return false;
+            if (count == 1) allowed.Remove(skillName);
+            else allowed[skillName] = count - 1;
+            return true;
+        }
+    }
+
+    public void Clear(string sessionId)
+    {
+        _active.TryRemove(sessionId, out _);
+        _manualInvocations.TryRemove(sessionId, out _);
+    }
 
     public string? ActiveSkill(string sessionId) =>
         _active.TryGetValue(sessionId, out var a) ? a.SkillName : null;

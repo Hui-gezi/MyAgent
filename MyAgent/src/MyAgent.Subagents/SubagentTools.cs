@@ -60,14 +60,32 @@ public sealed class ListAgentsTool(SubagentRuntime runtime) : ITool
         {
             new { name = "lead", status = "root", description = "root agent" },
         };
+        // Settled children keep their stop reason / failure detail in the durable SubagentEnd log.
+        var lastEnds = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var evt in context.Session.Events)
+        {
+            if (evt.Type != SessionEventTypes.SubagentEnd) continue;
+            if (evt.Data.TryGetProperty("childId", out var cid) && cid.GetString() is { } id)
+                lastEnds[id] = evt.Data;
+        }
         foreach (var child in runtime.ListDescendants(context.Session))
         {
             var act = runtime.Find(child.ChildId);
+            string? stopReason = act?.LastStopReason;
+            string? error = act?.LastError;
+            if (act is null && lastEnds.TryGetValue(child.ChildId, out var end))
+            {
+                stopReason = end.TryGetProperty("stopReason", out var sr) ? sr.GetString() : null;
+                error = end.TryGetProperty("error", out var er) && er.ValueKind == JsonValueKind.String
+                    ? er.GetString() : null;
+            }
             entries.Add(new
             {
                 name = child.Name,
                 status = act?.Status ?? "inactive",
                 description = child.Label,
+                stopReason,
+                error,
             });
         }
         return Task.FromResult(new ToolResult(JsonSerializer.Serialize(entries, Session.JsonOptions)));

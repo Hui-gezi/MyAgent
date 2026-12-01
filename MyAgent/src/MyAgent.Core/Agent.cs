@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 
 namespace MyAgent.Core;
 
@@ -16,6 +16,7 @@ public sealed class AgentOptions
     public int ContextWindow { get; set; } = 1_048_576;
     public bool ThinkingEnabled { get; set; } = true;
     public int MaxParallelToolCalls { get; set; } = ToolBatch.DefaultMaxParallelToolCalls;
+    public IImageAttachmentResolver? ImageAttachments { get; set; }
 }
 
 public sealed class Agent(
@@ -29,10 +30,12 @@ public sealed class Agent(
     private Task? _driver;
     private int _pendingTurns;
     private CancellationTokenSource? _turnCts;
+    private bool _stopping;
     private string? _lastCommittedSystem;
 
     public Session Session => session;
     public bool IsRunning { get; private set; }
+    public bool IsStopping { get { lock (_driverLock) return _stopping; } }
     public AgentInbox Inbox { get; } = new();
     public Func<Session, CancellationToken, Task>? PreStepAsync { get; set; }
 
@@ -66,13 +69,16 @@ public sealed class Agent(
     public event Action<StreamChunk>? AssistantStream;
     public event Action<bool>? RunningChanged;
     public event Action<Exception>? Error;
+    public event Action? Stopped;
 
-    public void Followup(string text, string source = "user")
+    public void Followup(string text, string source = "user", IReadOnlyList<ImageAttachmentRef>? images = null)
     {
-        session.Append(SessionEventTypes.UserMessage, new { text, source });
-        Inbox.QueueTurn(new InboxMessage(text, source, DateTimeOffset.UtcNow));
         lock (_driverLock)
         {
+            if (_stopping)
+                throw new HarnessError("agent_stopped", "Cannot queue a turn on a stopped agent.");
+            session.Append(SessionEventTypes.UserMessage, new { text, source, images = images?.ToList() ?? [] });
+            Inbox.QueueTurn(new InboxMessage(text, source, DateTimeOffset.UtcNow) { Images = images?.ToList() ?? [] });
             _pendingTurns++;
             if (_driver is null || _driver.IsCompleted)
                 _driver = Task.Run(KickAsync);
@@ -80,21 +86,65 @@ public sealed class Agent(
     }
 
     /// <summary>Steer a running agent: message reaches the next step without opening a new turn.</summary>
-    public void Steer(string text, string source = "agent-message")
+    public void Steer(string text, string source = "agent-message", IReadOnlyList<ImageAttachmentRef>? images = null)
     {
-        session.Append(SessionEventTypes.UserMessage, new { text, source });
-        Inbox.QueueStep(new InboxMessage(text, source, DateTimeOffset.UtcNow));
+        lock (_driverLock)
+        {
+            if (_stopping)
+                throw new HarnessError("agent_stopped", "Cannot steer a stopped agent.");
+            session.Append(SessionEventTypes.UserMessage, new { text, source, images = images?.ToList() ?? [] });
+            Inbox.QueueStep(new InboxMessage(text, source, DateTimeOffset.UtcNow) { Images = images?.ToList() ?? [] });
+        }
     }
 
     /// <summary>Inject context for the next step without starting or steering a turn.</summary>
     public void Inject(string text, string source = "notice")
     {
-        session.Append(SessionEventTypes.UserMessage, new { text, source });
+        lock (_driverLock)
+        {
+            if (_stopping)
+                throw new HarnessError("agent_stopped", "Cannot inject context into a stopped agent.");
+            session.Append(SessionEventTypes.UserMessage, new { text, source });
+        }
     }
 
-    public Task WhenIdleAsync(CancellationToken ct = default) => Inbox.WhenIdleAsync(ct);
+    public async Task WhenIdleAsync(CancellationToken ct = default)
+    {
+        while (true)
+        {
+            Task? driver;
+            lock (_driverLock)
+            {
+                if (_pendingTurns == 0 && (_driver is null || _driver.IsCompleted)) return;
+                driver = _driver;
+            }
+            if (driver is not null)
+                await driver.WaitAsync(ct);
+            else
+                await Task.Yield();
+        }
+    }
 
-    public void Cancel() => _turnCts?.Cancel();
+    public void Cancel()
+    {
+        lock (_driverLock) _turnCts?.Cancel();
+    }
+
+    /// <summary>Cancel active and queued work, then wait until the driver has fully settled.</summary>
+    public async Task StopAsync(CancellationToken ct = default)
+    {
+        Task? driver;
+        lock (_driverLock)
+        {
+            _stopping = true;
+            _pendingTurns = 0;
+            Inbox.Clear();
+            _turnCts?.Cancel();
+            driver = _driver;
+        }
+        if (driver is not null) await driver.WaitAsync(ct);
+        Stopped?.Invoke();
+    }
 
     /// <summary>
     /// The single driver loop. Two rules make it lossless:
@@ -108,6 +158,14 @@ public sealed class Agent(
     {
         while (true)
         {
+            lock (_driverLock)
+            {
+                if (_stopping)
+                {
+                    _driver = null;
+                    return;
+                }
+            }
             if (await TurnAsync()) continue;
             lock (_driverLock)
             {
@@ -120,15 +178,17 @@ public sealed class Agent(
 
     private async Task<bool> TurnAsync()
     {
+        using var cts = new CancellationTokenSource();
+        string turnId;
         lock (_driverLock)
         {
-            if (_pendingTurns <= 0) return false;
+            if (_stopping || _pendingTurns <= 0) return false;
             _pendingTurns--;
+            Inbox.TryTakeTurn(out _);
+            turnId = $"turn_{Guid.NewGuid():N}";
+            _turnCts = cts;
         }
 
-        var turnId = $"turn_{Guid.NewGuid():N}";
-        using var cts = new CancellationTokenSource();
-        _turnCts = cts;
         var ct = cts.Token;
         var turnStartSeq = session.Append(SessionEventTypes.TurnStart, new { turnId }).Seq;
         SetRunning(true);
@@ -168,6 +228,7 @@ public sealed class Agent(
                 var messageTokens = messages.Sum(m => m.Blocks.Sum(b => b switch
                 {
                     TextBlock tb => tb.Text.Length / 4,
+                    ImageBlock => 1024,
                     ThinkingBlock th => th.Text.Length / 4,
                     ToolUseBlock tu => tu.Input.GetRawText().Length / 4 + tu.Name.Length,
                     ToolResultBlock tr => tr.Content.Length / 4,
@@ -190,6 +251,7 @@ public sealed class Agent(
                     Tools = [.. toolSpecs],
                     MaxTokens = options.MaxTokens,
                     ThinkingEnabled = options.ThinkingEnabled,
+                    ImageAttachments = options.ImageAttachments,
                 };
 
                 AssistantOutcome outcome;
@@ -269,43 +331,60 @@ public sealed class Agent(
         }
         finally
         {
-            _turnCts = null;
             SetRunning(false);
             Inbox.ExitTurn();
             // Transient per-turn state (skill allowed-tools whitelist) never leaks into the next turn.
             TurnSettled?.Invoke(stopReason);
         }
 
-        // Features may admit a follow-up turn after this one settles (e.g. goal auto-continuation).
-        // Run after the closed turn so a hook failure never corrupts it.
-        if (AfterTurnAsync is not null)
+        try
         {
-            try
+            // Human/steered work queued during the turn takes precedence over automatic continuation.
+            lock (_driverLock)
             {
-                var action = await AfterTurnAsync(session, stopReason, CancellationToken.None);
-                if (action?.Prompt is { Length: > 0 } prompt)
+                if (_pendingTurns > 0 || _stopping) return true;
+            }
+
+            // Failed or interrupted turns never admit automatic work. The feature layer disarms
+            // its continuation authority from TurnSettled.
+            if (stopReason is not ("cancelled" or "error" or "interrupted") && AfterTurnAsync is not null)
+            {
+                try
                 {
-                    session.Append(SessionEventTypes.UserMessage,
-                        new { text = prompt, source = action.Source ?? "feature" });
-                    Interlocked.Increment(ref _pendingTurns);
+                    var action = await AfterTurnAsync(session, stopReason, ct);
+                    if (action?.Prompt is { Length: > 0 } prompt)
+                    {
+                        lock (_driverLock)
+                        {
+                            if (_stopping) return true;
+                            session.Append(SessionEventTypes.UserMessage,
+                                new { text = prompt, source = action.Source ?? "feature" });
+                            _pendingTurns++;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                catch (Exception ex)
+                {
+                    Error?.Invoke(ex);
                 }
             }
-            catch (Exception ex)
+
+            lock (_driverLock)
             {
-                Error?.Invoke(ex);
+                if (_pendingTurns > 0) return true;
             }
-        }
 
-        lock (_driverLock)
+            // The run is about to idle: settle any stale in_progress todos so the task list
+            // never keeps showing "working" after the conversation has finished. The model is
+            // asked to close its own list, but it may forget — this is the durable safety net.
+            FinalizeTodos(stopReason);
+            return false;
+        }
+        finally
         {
-            if (_pendingTurns > 0) return true;
+            lock (_driverLock) _turnCts = null;
         }
-
-        // The run is about to idle: settle any stale in_progress todos so the task list
-        // never keeps showing "working" after the conversation has finished. The model is
-        // asked to close its own list, but it may forget — this is the durable safety net.
-        FinalizeTodos(stopReason);
-        return false;
     }
 
     /// <summary>

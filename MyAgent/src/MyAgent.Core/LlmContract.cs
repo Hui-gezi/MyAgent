@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 
 namespace MyAgent.Core;
 
@@ -12,6 +12,7 @@ public sealed class LlmRequest
     public IReadOnlyList<ToolSpec>? Tools { get; init; }
     public int MaxTokens { get; init; } = 256_000;
     public bool ThinkingEnabled { get; init; } = true;
+    public IImageAttachmentResolver? ImageAttachments { get; init; }
 }
 
 public abstract record StreamChunk;

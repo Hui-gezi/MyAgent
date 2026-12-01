@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\MyAgent.App\MyAgent.App.csproj" />
+    <ProjectReference Include="..\MyAgent.Memory\MyAgent.Memory.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

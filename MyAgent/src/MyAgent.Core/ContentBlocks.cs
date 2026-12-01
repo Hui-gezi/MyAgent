@@ -7,6 +7,8 @@ public abstract record ContentBlock;
 
 public sealed record TextBlock(string Text) : ContentBlock;
 
+public sealed record ImageBlock(ImageAttachmentRef Image) : ContentBlock;
+
 public sealed record ThinkingBlock(string Text, string? Signature = null) : ContentBlock;
 
 public sealed record ToolUseBlock(string Id, string Name, JsonElement Input) : ContentBlock;
@@ -18,7 +20,15 @@ public sealed class LlmMessage
     public string Role { get; set; } = "user";
     public List<ContentBlock> Blocks { get; set; } = [];
 
-    public static LlmMessage User(string text) => new() { Role = "user", Blocks = [new TextBlock(text)] };
+    public static LlmMessage User(string text, IEnumerable<ImageAttachmentRef>? images = null)
+    {
+        var imageList = images?.ToList() ?? [];
+        var blocks = new List<ContentBlock>();
+        if (!string.IsNullOrWhiteSpace(text) || imageList.Count == 0)
+            blocks.Add(new TextBlock(text));
+        blocks.AddRange(imageList.Select(image => (ContentBlock)new ImageBlock(image)));
+        return new() { Role = "user", Blocks = blocks };
+    }
     public static LlmMessage Assistant(List<ContentBlock> blocks) => new() { Role = "assistant", Blocks = blocks };
 }
 
@@ -32,6 +42,8 @@ public sealed class ContentBlockConverter : JsonConverter<ContentBlock>
         return type switch
         {
             "text" => new TextBlock(root.GetProperty("text").GetString() ?? ""),
+            "image" => new ImageBlock(root.GetProperty("attachment").Deserialize<ImageAttachmentRef>(options)
+                ?? throw new JsonException("Image attachment is missing.")),
             "thinking" => new ThinkingBlock(
                 root.GetProperty("thinking").GetString() ?? "",
                 root.TryGetProperty("signature", out var sig) && sig.ValueKind == JsonValueKind.String ? sig.GetString() : null),
@@ -55,6 +67,11 @@ public sealed class ContentBlockConverter : JsonConverter<ContentBlock>
             case TextBlock t:
                 writer.WriteString("type", "text");
                 writer.WriteString("text", t.Text);
+                break;
+            case ImageBlock image:
+                writer.WriteString("type", "image");
+                writer.WritePropertyName("attachment");
+                JsonSerializer.Serialize(writer, image.Image, options);
                 break;
             case ThinkingBlock th:
                 writer.WriteString("type", "thinking");

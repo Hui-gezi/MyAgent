@@ -1,9 +1,12 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 
 namespace MyAgent.Core;
 
 /// <summary>A message admitted into an agent's inbox.</summary>
-public sealed record InboxMessage(string Text, string Source, DateTimeOffset At);
+public sealed record InboxMessage(string Text, string Source, DateTimeOffset At)
+{
+    public IReadOnlyList<ImageAttachmentRef> Images { get; init; } = [];
+}
 
 /// <summary>
 /// Durable inbox with two ordered queues, mirroring dsh-agent-loop's next-turn / next-step
@@ -24,22 +27,37 @@ public sealed class AgentInbox
 
     public bool HasPendingStep => !_nextStep.IsEmpty;
     public bool HasPendingTurn => !_nextTurn.IsEmpty;
-    // Idle means no active turn. Queues are signal-only (the driver consumes them via pendingTurns),
-    // so a lingering queued message must not make a finished agent look busy forever.
     public bool IsIdle => Volatile.Read(ref _activeTurns) == 0;
 
     public void QueueTurn(InboxMessage message)
     {
-        _nextTurn.Enqueue(message);
-        SignalStep();
+        lock (_gate)
+        {
+            _nextTurn.Enqueue(message);
+            SignalStepLocked();
+        }
         Inserted?.Invoke();
     }
 
     public void QueueStep(InboxMessage message)
     {
-        _nextStep.Enqueue(message);
-        SignalStep();
+        lock (_gate)
+        {
+            _nextStep.Enqueue(message);
+            SignalStepLocked();
+        }
         Inserted?.Invoke();
+    }
+
+    public void Clear()
+    {
+        lock (_gate)
+        {
+            _nextTurn.Clear();
+            _nextStep.Clear();
+            SignalStepLocked();
+            SignalIdleLocked();
+        }
     }
 
     /// <summary>Drain messages that should be delivered at the next step boundary.</summary>
@@ -54,60 +72,51 @@ public sealed class AgentInbox
 
     public void EnterTurn()
     {
-        Interlocked.Increment(ref _activeTurns);
+        lock (_gate) _activeTurns++;
         IdleChanged?.Invoke();
     }
 
     public void ExitTurn()
     {
-        Interlocked.Decrement(ref _activeTurns);
-        SignalIdle();
+        lock (_gate)
+        {
+            _activeTurns--;
+            SignalIdleLocked();
+        }
         IdleChanged?.Invoke();
     }
 
     public Task WaitForStepAsync(CancellationToken ct)
     {
-        if (HasPendingStep) return Task.CompletedTask;
         lock (_gate)
         {
             if (HasPendingStep) return Task.CompletedTask;
             _stepWaiter ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var task = _stepWaiter.Task;
-            ct.Register(() => { lock (_gate) _stepWaiter?.TrySetResult(false); });
-            return task;
+            return _stepWaiter.Task.WaitAsync(ct);
         }
     }
 
     public Task WhenIdleAsync(CancellationToken ct)
     {
-        if (IsIdle) return Task.CompletedTask;
         lock (_gate)
         {
-            if (IsIdle) return Task.CompletedTask;
+            if (_activeTurns == 0) return Task.CompletedTask;
             _idleWaiter ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var task = _idleWaiter.Task;
-            ct.Register(() => { lock (_gate) _idleWaiter?.TrySetResult(false); });
-            return task;
+            return _idleWaiter.Task.WaitAsync(ct);
         }
     }
 
-    private void SignalStep()
+    private void SignalStepLocked()
     {
-        lock (_gate)
-        {
-            _stepWaiter?.TrySetResult(true);
-            _stepWaiter = null;
-        }
+        _stepWaiter?.TrySetResult(true);
+        _stepWaiter = null;
     }
 
-    private void SignalIdle()
+    private void SignalIdleLocked()
     {
-        if (!IsIdle) return;
-        lock (_gate)
-        {
-            _idleWaiter?.TrySetResult(true);
-            _idleWaiter = null;
-        }
+        if (_activeTurns != 0) return;
+        _idleWaiter?.TrySetResult(true);
+        _idleWaiter = null;
     }
 }
 

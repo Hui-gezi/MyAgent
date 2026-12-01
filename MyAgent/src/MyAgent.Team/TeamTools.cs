@@ -68,7 +68,7 @@ public sealed class TeamTaskCreateTool(TeamService team) : ITool
             var description = GetString(args, "description") ?? "";
             var task = team.Create(context.Session, subject, description,
                 GetArray(args, "blocked_by"), GetArray(args, "write_scopes"));
-            return Task.FromResult(new ToolResult(TeamJson.Task(new TeamTaskView(task, false, []))));
+            return Task.FromResult(new ToolResult(TeamJson.Task(team.Get(context.Session, task.Id)!)));
         }
         catch (HarnessError ex) { return Task.FromResult(ToolResult.Error(ex.Message, ex.Code)); }
     }
@@ -116,8 +116,12 @@ public sealed class TeamTaskListTool(TeamService team) : ITool
             : args.TryGetProperty("ready", out var r2) && r2.ValueKind == JsonValueKind.False ? false : null;
         var cursor = TeamTaskCreateTool.GetInt(args, "cursor") ?? 0;
         var limit = TeamTaskCreateTool.GetInt(args, "limit") ?? 50;
-        var views = team.List(context.Session, status, owner, unowned, ready, cursor, limit);
-        return Task.FromResult(new ToolResult(TeamJson.List(views)));
+        try
+        {
+            var views = team.List(context.Session, status, owner, unowned, ready, cursor, limit);
+            return Task.FromResult(new ToolResult(TeamJson.List(views)));
+        }
+        catch (HarnessError ex) { return Task.FromResult(ToolResult.Error(ex.Message, ex.Code)); }
     }
 }
 
@@ -138,10 +142,14 @@ public sealed class TeamTaskGetTool(TeamService team) : ITool
     public Task<ToolResult> ExecuteAsync(JsonElement args, ToolContext context, CancellationToken cancellationToken)
     {
         var id = TeamTaskCreateTool.GetString(args, "task_id") ?? "";
-        var view = team.Get(context.Session, id);
-        return Task.FromResult(view is null
-            ? ToolResult.Error($"Task '{id}' not found.", "team_task_not_found")
-            : new ToolResult(TeamJson.Task(view)));
+        try
+        {
+            var view = team.Get(context.Session, id);
+            return Task.FromResult(view is null
+                ? ToolResult.Error($"Task '{id}' not found.", "team_task_not_found")
+                : new ToolResult(TeamJson.Task(view)));
+        }
+        catch (HarnessError ex) { return Task.FromResult(ToolResult.Error(ex.Message, ex.Code)); }
     }
 }
 

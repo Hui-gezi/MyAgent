@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using MyAgent.Core;
 
@@ -18,6 +18,9 @@ public sealed class MockProvider : ILlmProvider
             .Select(b => b.Text)
             .LastOrDefault(t => !t.StartsWith('<')) ?? "";
         var toolNames = request.Tools?.Select(t => t.Name).ToHashSet() ?? [];
+        var imageCount = request.Messages
+            .LastOrDefault(message => message.Role == "user" && message.Blocks.OfType<ImageBlock>().Any())
+            ?.Blocks.OfType<ImageBlock>().Count() ?? 0;
 
         await foreach (var chunk in EmitReasoningAsync("分析用户请求，决定下一步行动。", cancellationToken))
             yield return chunk;
@@ -163,7 +166,7 @@ public sealed class MockProvider : ILlmProvider
 
         var reply = hasToolResult
             ? "工具已执行完成。以上是本次任务的结果，如需继续请告诉我。"
-            : $"收到你的消息：「{lastUserText}」。这是 mock 模型的回复，配置 API Key 后即可连接真实模型。";
+            : $"收到你的消息：「{lastUserText}」。{(imageCount > 0 ? $"另收到 {imageCount} 张图片。" : "")}这是 mock 模型的回复，配置 API Key 后即可连接真实模型。";
         await foreach (var chunk in EmitTextAsync(reply, cancellationToken))
             yield return chunk;
         // Demo cache buckets: 40 of the 100 prompt tokens served from cache → 40% hit.

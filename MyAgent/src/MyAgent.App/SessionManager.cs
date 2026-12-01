@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using MyAgent.Compaction;
 using MyAgent.Context;
 using MyAgent.Core;
@@ -19,6 +19,7 @@ using MyAgent.Permissions;
 using MyAgent.Sandbox;
 using MyAgent.Skills;
 using MyAgent.Mcp;
+using MyAgent.Memory;
 
 namespace MyAgent.App;
 
@@ -32,7 +33,7 @@ public sealed class RoutingProvider(SettingsService settings) : ILlmProvider
     public IAsyncEnumerable<StreamChunk> StreamAsync(LlmRequest request, CancellationToken cancellationToken = default)
     {
         var current = settings.Current;
-        var signature = $"{current.Provider}|{current.ApiKey}|{current.BaseUrl}|{current.Effort}|{current.Thinking}";
+        var signature = $"{current.ActiveProtocol}|{current.Provider}|{current.ApiKey}|{current.BaseUrl}|{current.Effort}|{current.Thinking}";
         if (_cached is null || signature != _cachedSignature)
         {
             (_cached as IDisposable)?.Dispose();
@@ -42,7 +43,7 @@ public sealed class RoutingProvider(SettingsService settings) : ILlmProvider
         return _cached.StreamAsync(request, cancellationToken);
     }
 
-    private static ILlmProvider Create(HarnessSettings settings) => settings.Provider switch
+    private static ILlmProvider Create(HarnessSettings settings) => settings.ActiveProtocol switch
     {
         "anthropic" => new AnthropicProvider(new AnthropicOptions
         {
@@ -73,7 +74,7 @@ public sealed class LiveSession
     public BasicCompactor? Compactor { get; set; }
 }
 
-public sealed class SessionManager : ISessionDispatcher, IDisposable
+public sealed class SessionManager : ISessionDispatcher, IDisposable, IAsyncDisposable
 {
     private readonly ConcurrentDictionary<string, LiveSession> _live = new();
     private readonly RoutingProvider _provider;
@@ -102,6 +103,11 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
 
     public SessionStore Store { get; }
     public SettingsService Settings { get; }
+    public ImageAttachmentStore Attachments { get; }
+
+    /// <summary>Two-track persistent memory: global (all workspaces) + per-workspace.
+    /// Static instruction files are resolved by the same store but belong to the system prompt.</summary>
+    public MemoryStore Memory { get; }
 
     // Skills: global instruction packages (Claude Agent Skills compatible).
     public SkillCatalog Skills { get; }
@@ -132,6 +138,8 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
     {
         Store = store;
         Settings = settings;
+        Attachments = new ImageAttachmentStore(store.DataHome);
+        Memory = new MemoryStore(store.Home, store.DataHome);
         _provider = new RoutingProvider(settings);
         settings.Changed += OnSettingsChanged;
 
@@ -144,12 +152,28 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         Skills = new SkillCatalog(SkillHome);
 
         Subagents = new SubagentRuntime(CreateChildAgent, maxDepth: 2, maxActive: 8);
+        Teams.RootSessionResolver = session => _live.TryGetValue(Subagents.RootSessionId(session), out var root)
+            ? root.Session
+            : session;
+        Teams.IsLead = session => Subagents.RootSessionId(session) == session.Id;
+        Teams.ResolveOwnerName = (caller, target) =>
+        {
+            var rootId = Subagents.RootSessionId(caller);
+            if (target == rootId) return "lead";
+            var targetId = Subagents.ResolveName(caller, target);
+            if (targetId is null) return null;
+            var activation = Subagents.Find(targetId);
+            return activation is { Closing: false } && activation.RootSession.Id == rootId
+                ? activation.Name
+                : null;
+        };
         Jobs = new JobRegistry(id => _live.TryGetValue(id, out var l) ? l.Session : null);
         Workflows = new WorkflowService(Subagents);
         // 定时任务是会话数据的一部分，跟随数据目录（而非配置锚点）。
         Schedules = new ScheduleStore(store.DataHome);
         ScheduleRunner = new ScheduleRunner(Schedules, this);
-        GoalDriver = new GoalRoundDriver(Goals);
+        GoalDriver = new GoalRoundDriver(Goals,
+            (session, ct) => Subagents.WaitForTreeWorkAsync(Subagents.RootSessionId(session), ct));
         ExitPlanTool = new ExitPlanModeTool(Plans, Questions);
 
         _promptAssembler.DynamicSections = session =>
@@ -161,6 +185,19 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
             var mcpSection = Mcp.RenderPromptSection();
             if (mcpSection.Length > 0) sections.Add(mcpSection);
             return sections;
+        };
+
+        // Static instructions (human-written, additive, stable system-prompt prefix).
+        // User-level first, then project files; each has its own switch. These are NOT memory.
+        _promptAssembler.InstructionPaths = session =>
+        {
+            var current = Settings.Current;
+            var files = new List<(string Name, string Path)>();
+            if (current.GlobalInstructionsEnabled)
+                files.Add(("~/.myagent/AGENTS.md", Memory.GlobalInstructionsPath));
+            if (current.ProjectInstructionsEnabled)
+                files.AddRange(Memory.ProjectInstructionPaths(session.Cwd));
+            return files;
         };
 
         // MCP: connect the configured fleet in the background (never blocks startup) and
@@ -181,9 +218,10 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         Approvals.SetAnswerer(ApprovalInbox);
         Permissions = new PermissionPresetService(SandboxPolicy, Approvals)
         {
-            DefaultPreset = string.IsNullOrEmpty(settings.Current.PermissionPreset)
-                ? "workspace-write"
-                : settings.Current.PermissionPreset,
+            DefaultPreset = settings.Current.PermissionPresetConfigured &&
+                !string.IsNullOrEmpty(settings.Current.PermissionPreset)
+                ? settings.Current.PermissionPreset
+                : null,
         };
         if (OperatingSystem.IsWindows())
             _sandboxProvider = new WindowsAclSandboxProvider();
@@ -197,6 +235,15 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
     }
 
     public LiveSession? Get(string id) => _live.GetValueOrDefault(id);
+
+    /// <summary>Moves a BLANK live session into another workspace, keeping its id, drafts and
+    /// Agent instance. Callers must check SessionStore.IsBlank first — a session with content
+    /// must never be relocated, because its history describes the old workspace.</summary>
+    public bool MoveSession(string id, string newCwd)
+    {
+        var live = Ensure(id);
+        return Store.MoveSession(live.Session, newCwd);
+    }
 
     /// <summary>是否有任何会话正在运行（含子代理会话）。
     /// 数据目录等"会挪动会话文件"的配置修改前必须检查。</summary>
@@ -216,9 +263,15 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
             running = _live.TryGetValue(s.Id, out var live) && live.Agent.IsRunning,
         })];
 
-    public void Remove(string id)
+    public async Task RemoveAsync(string id)
     {
-        if (_live.TryRemove(id, out var live)) live.Agent.Cancel();
+        if (_live.TryGetValue(id, out var live))
+        {
+            await live.Agent.StopAsync();
+            await Subagents.StopRootAsync(id);
+            _live.TryRemove(id, out _);
+            Subagents.UnregisterRoot(id);
+        }
         Store.DeleteSession(id);
     }
 
@@ -274,6 +327,7 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
             ContextWindow = settings.ContextWindow,
             // 输出上限按模型设置（不再由 Provider 硬压 8192）。
             MaxTokens = settings.MaxOutputTokens,
+            ImageAttachments = Attachments,
         };
         var tools = new ToolRegistry();
         // Enforcing families share ONE ToolSandbox so bash and fs escalate identically.
@@ -314,6 +368,13 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         tools.Register(new WaitAgentTool(Subagents, id => _live.TryGetValue(id, out var l) ? l.Agent : null));
         // skills（全局指令包；目录注入走 DynamicSections，正文经 skill 工具按需加载）
         tools.Register(new SkillTool(Skills, SkillActivations, IsSkillDisabled));
+        // Memory: explicit writes only (user says "记住..."); the index lives in runtime-context.
+        // The switch is evaluated per call so toggling settings takes effect immediately.
+        tools.Register(new MemoryWriteTool(Memory, () => session.Cwd, scope =>
+        {
+            var current = Settings.Current;
+            return scope == "global" ? current.IsGlobalMemoryEnabled : current.IsProjectMemoryEnabled;
+        }));
         // MCP：当前已发现的外部工具 + 三个共享资源工具（子代理同样继承）。
         RegisterMcpTools(tools);
 
@@ -330,20 +391,37 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         agent.ContextOverflowRecoveryAsync = async (s, ct) =>
             live.Compactor is not null && await live.Compactor.ForceCompactAsync(s, ct);
         agent.AfterTurnAsync = (s, stop, ct) => GoalDriver.OnAfterTurnAsync(s, stop, ct);
-        // Policy narration travels in the per-request runtime-context snapshot (cache-safe).
-        agent.RuntimeContextSections = s => Permissions.RenderContext(s);
+        // Per-request runtime context (cache-safe): policy narration plus the memory INDEX.
+        // Memory bodies are never injected here — the model reads a topic file on demand.
+        // Keeping this out of the stable system-prompt prefix is deliberate: memory changes
+        // often and would otherwise invalidate the prompt cache on every write.
+        agent.RuntimeContextSections = s =>
+        {
+            var sections = new List<string>(Permissions.RenderContext(s));
+            var current = Settings.Current;
+            var section = Memory.RenderRuntimeSection(
+                s.Cwd, current.IsGlobalMemoryEnabled, current.IsProjectMemoryEnabled);
+            if (section.Length > 0) sections.Add(section);
+            return sections;
+        };
         // Skill allowed-tools whitelist: gates every tool call while a skill is active;
         // cleared when the turn settles so it never leaks into the next conversation turn.
         agent.ToolGate = toolName => SkillActivations.IsToolAllowed(session.Id, toolName)
             ? null
             : ToolResult.Error(SkillActivations.DenyMessage(session.Id, toolName), "skill_tool_blocked");
-        agent.TurnSettled = _ => SkillActivations.Clear(session.Id);
+        agent.TurnSettled = stopReason =>
+        {
+            SkillActivations.Clear(session.Id);
+            if (stopReason is "cancelled" or "error" or "interrupted")
+                Goals.Disarm(session);
+        };
 
         agent.EventAppended += evt => SessionEventBroadcast?.Invoke(session.Id, evt);
         agent.AssistantStream += chunk => SessionStreamBroadcast?.Invoke(session.Id, chunk);
         agent.RunningChanged += running => SessionRunningBroadcast?.Invoke(session.Id, running);
-        agent.Error += ex => SessionEventBroadcast?.Invoke(session.Id,
-            FeatureEvent("agent/error", new { message = ex.Message }));
+        // Durable: the transcript card is the ONLY error surface (no toast), so it must
+        // survive switching sessions/restarting. EventAppended already broadcasts to the UI.
+        agent.Error += ex => session.Append(SessionEventTypes.AgentError, new { message = ex.Message });
 
         _live[session.Id] = live;
         if (isRoot) Subagents.RegisterRoot(agent);
@@ -364,8 +442,10 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
             FeatureEvent("compaction/status", new { state = "running" }));
         compactor.Finished += () => SessionEventBroadcast?.Invoke(sid,
             FeatureEvent("compaction/status", new { state = "done" }));
-        compactor.Failed += ex => SessionEventBroadcast?.Invoke(sid,
-            FeatureEvent("agent/error", new { message = $"上下文压缩失败（本轮将继续使用完整历史）：{ex.Message}" }));
+        // Same durable card as a turn error — but this one is non-fatal (the turn continues),
+        // so it is recorded as a notice rather than interrupting the user with a popup.
+        compactor.Failed += ex => live.Session.Append(SessionEventTypes.AgentError,
+            new { message = $"上下文压缩失败（本轮将继续使用完整历史）：{ex.Message}" });
         live.Compactor = compactor;
     }
 
@@ -440,9 +520,12 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
             live.Options.MaxTokens = settings.MaxOutputTokens;
             AttachCompactor(live, settings);
         }
-        // The default preset applies to FUTURE sessions; live sessions keep their durable knobs.
-        if (!string.IsNullOrEmpty(settings.PermissionPreset))
-            Permissions.DefaultPreset = settings.PermissionPreset;
+        // An explicit preset applies to FUTURE sessions; absent presets keep inferring
+        // from the independent sandbox/approval defaults. Live sessions keep durable knobs.
+        Permissions.DefaultPreset = settings.PermissionPresetConfigured &&
+            !string.IsNullOrEmpty(settings.PermissionPreset)
+            ? settings.PermissionPreset
+            : null;
         // MCP fleet reconciliation: only when the mcpServers list actually changed
         // (whole-entry identity; unchanged siblings keep their connections).
         var signature = McpSignature(settings.McpServers);
@@ -453,20 +536,27 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable
         }
     }
 
-    public void Dispose()
+    public void Dispose() => Task.Run(DisposeAsync).GetAwaiter().GetResult();
+
+    public async ValueTask DisposeAsync()
     {
         Settings.Changed -= OnSettingsChanged;
         Mcp.Changed -= OnMcpChanged;
-        // Dispose the fleet on a pool thread. Disposing inline from the UI thread deadlocks:
-        // every `await` inside McpConnection.DisposeAsync resumes on the captured context, which
-        // is the very thread blocked in Wait() — exit stalled for the full 10s timeout and the
-        // child MCP processes were left orphaned.
-        try
+        await ScheduleRunner.DisposeAsync();
+
+        var roots = _live.Values.Where(l => l.Session.ParentSessionId is null).ToArray();
+        foreach (var live in roots)
         {
-            Task.Run(async () => await Mcp.DisposeAsync()).Wait(TimeSpan.FromSeconds(10));
+            await live.Agent.StopAsync();
+            await Subagents.StopRootAsync(live.Session.Id);
+            Subagents.UnregisterRoot(live.Session.Id);
         }
-        catch (AggregateException) { /* shutdown: a failing server must not block exit */ }
-        ScheduleRunner.Dispose();
+        foreach (var live in _live.Values)
+            await live.Agent.StopAsync();
+        await Jobs.DisposeAsync();
+        _live.Clear();
+
+        await Mcp.DisposeAsync();
         // Revoke the revocable temp grants and delete private temp trees; standing
         // workspace ACEs stay by design (the cross-session reuse cache).
         _sandboxProvider?.Dispose();

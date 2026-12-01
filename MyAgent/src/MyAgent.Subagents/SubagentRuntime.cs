@@ -25,10 +25,16 @@ public sealed class SubagentActivation
     public TaskCompletionSource<SubagentResult> Result { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    /// <summary>Last settled stop reason ("completed" / "cancelled" / "timeout" / "error") — set when the run settles.</summary>
+    public string? LastStopReason { get; internal set; }
+
+    /// <summary>Failure detail for a non-completed settle (roster / parent notice display).</summary>
+    public string? LastError { get; internal set; }
+
     public string Status => Agent.IsRunning ? "running" : "inactive";
 }
 
-public sealed record SubagentResult(string ChildId, string Name, string StopReason, string Output);
+public sealed record SubagentResult(string ChildId, string Name, string StopReason, string Output, string? Error = null);
 
 /// <summary>Factory that creates and activates a real child Agent (implemented by the App layer).</summary>
 public delegate (Session Session, Agent Agent) SubagentFactory(
@@ -58,6 +64,15 @@ public sealed class SubagentRuntime
     }
 
     public void RegisterRoot(Agent root) => _roots[root.Session.Id] = root;
+    public void UnregisterRoot(string rootId) => _roots.TryRemove(rootId, out _);
+
+    public async Task StopRootAsync(string rootId, CancellationToken ct = default)
+    {
+        var activations = _resident.Values.Where(a => a.RootSession.Id == rootId).ToArray();
+        foreach (var activation in activations) activation.Agent.Cancel();
+        await Task.WhenAll(activations.Select(a => a.Agent.StopAsync(ct)));
+        await Task.WhenAll(activations.Select(a => a.Result.Task.WaitAsync(ct)));
+    }
 
     public string[] NamesOf(Session session)
     {
@@ -218,27 +233,41 @@ public sealed class SubagentRuntime
             {
                 try
                 {
-                    await WaitForNewTurnEndAsync(act.Agent.Session, baselineTurnEnds, FirstTurnTimeout);
+                    await WaitForNewTurnEndAsync(act.Agent, baselineTurnEnds, FirstTurnTimeout);
                     await act.Agent.WhenIdleAsync();
                 }
                 catch (TimeoutException)
                 {
                     stopReason = "timeout";
+                    await act.Agent.StopAsync();
                 }
 
                 var events = act.Agent.Session.Events;
                 if (stopReason == "completed") stopReason = StopReasonOf(events);
-                var result = new SubagentResult(act.ChildId, act.Name, stopReason, LastAssistantText(events));
+                // Surface the failure detail for non-completed settles so the roster and the
+                // parent notice show WHY, not just that it failed.
+                string? error = stopReason switch
+                {
+                    "error" => ErrorDetailOf(events) ?? "Turn ended with an error.",
+                    "timeout" => "First turn timed out after 10 minutes.",
+                    _ => null,
+                };
+                act.LastStopReason = stopReason;
+                act.LastError = error;
+                var result = new SubagentResult(act.ChildId, act.Name, stopReason, LastAssistantText(events), error);
 
                 act.Closing = true;
                 act.RootSession.Append(SessionEventTypes.SubagentEnd, new
                 {
                     childId = act.ChildId, runId = act.RunId, name = act.Name,
-                    stopReason = result.StopReason, output = result.Output,
+                    stopReason = result.StopReason, output = result.Output, error,
                 });
-                if (delivery == "parent" && _roots.TryGetValue(act.RootSession.Id, out var root))
+                if (delivery == "parent" && _roots.TryGetValue(act.RootSession.Id, out var root) &&
+                    !root.IsStopping)
                 {
-                    var notice = $"Subagent '{act.Name}' finished ({result.StopReason}).\n{result.Output}";
+                    var notice = $"Subagent '{act.Name}' finished ({result.StopReason}).\n" +
+                        (string.IsNullOrEmpty(result.Error) ? "" : $"Error: {result.Error}\n") +
+                        result.Output;
                     if (root.IsRunning) root.Steer(notice, "subagent-settled");
                     else root.Followup(notice, "subagent-settled");
                 }
@@ -246,10 +275,14 @@ public sealed class SubagentRuntime
             }
             catch (Exception ex)
             {
-                act.Result.TrySetResult(new SubagentResult(act.ChildId, act.Name, "error", ex.Message));
+                act.LastStopReason = "error";
+                act.LastError = ex.Message;
+                act.Result.TrySetResult(new SubagentResult(act.ChildId, act.Name, "error", "", ex.Message));
             }
             finally
             {
+                try { await act.Agent.StopAsync(); }
+                catch (OperationCanceledException) { }
                 _resident.TryRemove(act.ChildId, out _);
                 _reservedNames.TryRemove(act.Name, out _);
             }
@@ -259,27 +292,31 @@ public sealed class SubagentRuntime
     /// <summary>Completes once the session records a turn/end NEWER than the baseline, or throws
     /// TimeoutException. Subscribes instead of polling: the previous 30ms loop copied the whole
     /// event list ~33 times per second for the entire life of every subagent.</summary>
-    private static async Task WaitForNewTurnEndAsync(Session session, int baseline, TimeSpan timeout)
+    private static async Task WaitForNewTurnEndAsync(Agent agent, int baseline, TimeSpan timeout)
     {
         static int CountTurnEnds(Session s) => s.Events.Count(e => e.Type == SessionEventTypes.TurnEnd);
-        if (CountTurnEnds(session) > baseline) return;
+        if (CountTurnEnds(agent.Session) > baseline || agent.IsStopping) return;
 
         var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void OnAppended(SessionEvent evt)
         {
             // Only a freshly appended turn/end counts — inherited history never fires here.
             if (evt.Type == SessionEventTypes.TurnEnd) settled.TrySetResult();
         }
-        session.EventAppended += OnAppended;
+        void OnStopped() => stopped.TrySetResult();
+        agent.Session.EventAppended += OnAppended;
+        agent.Stopped += OnStopped;
         try
         {
             // A turn may have settled between the check above and the subscription.
-            if (CountTurnEnds(session) > baseline) return;
-            await settled.Task.WaitAsync(timeout);
+            if (CountTurnEnds(agent.Session) > baseline || agent.IsStopping) return;
+            await Task.WhenAny(settled.Task, stopped.Task).WaitAsync(timeout);
         }
         finally
         {
-            session.EventAppended -= OnAppended;
+            agent.Session.EventAppended -= OnAppended;
+            agent.Stopped -= OnStopped;
         }
     }
 
@@ -296,6 +333,18 @@ public sealed class SubagentRuntime
             "max-tokens" => "max-tokens",
             _ => "completed", // "stop" / "tool-calls" / "end-turn": a normal finish
         };
+    }
+
+    /// <summary>Surface the child's last failure for an "error" settle: the code + message of the
+    /// most recent assistant/attempt (provider error / empty response) in the child's log.</summary>
+    private static string? ErrorDetailOf(IReadOnlyList<SessionEvent> events)
+    {
+        var attempt = events.LastOrDefault(e => e.Type == SessionEventTypes.AssistantAttempt);
+        if (attempt is null ||
+            !attempt.Data.TryGetProperty("code", out var code) ||
+            !attempt.Data.TryGetProperty("message", out var msg))
+            return null;
+        return $"{code.GetString()}: {msg.GetString()}";
     }
 
     private static string LastAssistantText(IReadOnlyList<SessionEvent> events)

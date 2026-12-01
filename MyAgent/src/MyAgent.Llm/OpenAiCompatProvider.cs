@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
@@ -29,7 +29,7 @@ public sealed class OpenAiCompatProvider(OpenAiCompatOptions options, HttpClient
         if (string.IsNullOrWhiteSpace(options.ApiKey))
             throw new LlmException(LlmErrorCodes.Auth, "API key is not configured. Set it in Settings or via MYAGENT_API_KEY.");
 
-        var payload = SerializeRequest(request);
+        var payload = await SerializeRequest(request, cancellationToken);
         var url = options.BaseUrl.TrimEnd('/') + "/chat/completions";
 
         var response = await SendWithRetryAsync(url, payload, cancellationToken);
@@ -133,8 +133,9 @@ public sealed class OpenAiCompatProvider(OpenAiCompatOptions options, HttpClient
         }
     }
 
-    private string SerializeRequest(LlmRequest request)
+    private async Task<string> SerializeRequest(LlmRequest request, CancellationToken cancellationToken)
     {
+        var imageData = await ImageRequestHelper.ResolveAsync(request, cancellationToken);
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer))
         {
@@ -153,8 +154,8 @@ public sealed class OpenAiCompatProvider(OpenAiCompatOptions options, HttpClient
             // 不再一刀切压到 8192：thinking 计入同一配额，硬上限会让长思考在正文
             // 开始前就被 finish_reason=length 截断，表现为"跑着跑着静默停止"。
             writer.WriteNumber("max_tokens", request.MaxTokens);
-            writer.WriteBoolean("enable_thinking", options.Thinking);
-            if (options.Thinking) writer.WriteString("reasoning_effort", options.Effort);
+            writer.WriteBoolean("enable_thinking", request.ThinkingEnabled);
+            if (request.ThinkingEnabled) writer.WriteString("reasoning_effort", options.Effort);
 
             writer.WritePropertyName("messages");
             writer.WriteStartArray();
@@ -171,11 +172,13 @@ public sealed class OpenAiCompatProvider(OpenAiCompatOptions options, HttpClient
                 var reasoningParts = new StringBuilder();
                 var toolUses = new List<ToolUseBlock>();
                 var toolResults = new List<ToolResultBlock>();
+                var images = new List<ImageBlock>();
                 foreach (var block in message.Blocks)
                 {
                     switch (block)
                     {
                         case TextBlock t: textParts.Append(t.Text); break;
+                        case ImageBlock image: images.Add(image); break;
                         case ThinkingBlock th: reasoningParts.Append(th.Text); break;
                         case ToolUseBlock tu: toolUses.Add(tu); break;
                         case ToolResultBlock tr: toolResults.Add(tr); break;
@@ -217,11 +220,38 @@ public sealed class OpenAiCompatProvider(OpenAiCompatOptions options, HttpClient
                     }
                     writer.WriteEndObject();
                 }
-                else if (textParts.Length > 0)
+                else if (textParts.Length > 0 || images.Count > 0)
                 {
                     writer.WriteStartObject();
                     writer.WriteString("role", "user");
-                    writer.WriteString("content", textParts.ToString());
+                    if (images.Count == 0)
+                    {
+                        writer.WriteString("content", textParts.ToString());
+                    }
+                    else
+                    {
+                        writer.WritePropertyName("content");
+                        writer.WriteStartArray();
+                        if (textParts.Length > 0)
+                        {
+                            writer.WriteStartObject();
+                            writer.WriteString("type", "text");
+                            writer.WriteString("text", textParts.ToString());
+                            writer.WriteEndObject();
+                        }
+                        foreach (var image in images)
+                        {
+                            writer.WriteStartObject();
+                            writer.WriteString("type", "image_url");
+                            writer.WritePropertyName("image_url");
+                            writer.WriteStartObject();
+                            writer.WriteString("url", $"data:{image.Image.MediaType};base64,{Convert.ToBase64String(imageData[image.Image.Id])}");
+                            writer.WriteString("detail", "auto");
+                            writer.WriteEndObject();
+                            writer.WriteEndObject();
+                        }
+                        writer.WriteEndArray();
+                    }
                     writer.WriteEndObject();
                 }
             }

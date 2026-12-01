@@ -1,16 +1,27 @@
-﻿using System.Windows;
+using System.Collections.ObjectModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using MyAgent.App;
+using MyAgent.Core;
 using MyAgent.Sessions;
 
 namespace MyAgent.Desktop;
 
+public sealed record PendingImageVm(
+    ImageAttachmentRef Attachment,
+    string Name,
+    string SizeText,
+    ImageSource Preview);
+
 public partial class MainWindow : Window
 {
-    private readonly SessionStore _store = CreateStore();
+    private readonly SessionStore _store;
     private readonly SettingsService _settings;
 
     /// <summary>启动时解析数据目录：MYAGENT_HOME（测试隔离等显式指定，无条件生效）
@@ -44,24 +55,37 @@ public partial class MainWindow : Window
 
     /// <summary>输入框草稿按会话隔离：切走时保存文本与光标，切回时恢复。
     /// 只存在内存里（会话生命周期内），发送后清除。</summary>
-    private readonly Dictionary<string, (string Text, int Caret)> _inputDrafts = [];
+    private readonly Dictionary<string, (string Text, int Caret, IReadOnlyList<ImageAttachmentRef> Images)> _inputDrafts = [];
     private string? _inputDraftOwner;
     private bool _restoringDraft;
+    public ObservableCollection<PendingImageVm> PendingImages { get; } = [];
 
     /// <summary>聊天滚动宿主：虚拟化改造后位于 ChatList 模板内，构造时解析一次。
     /// 原有贴底跟随/滚轮转发/ScrollToEnd 逻辑全部继续作用于这个实例。</summary>
     private ScrollViewer ChatScroll = null!;
 
-    public MainWindow()
+    public MainWindow() : this(CreateStore()) { }
+
+    internal MainWindow(SessionStore store) : this(store, new SettingsService(store.Home)) { }
+
+    internal MainWindow(SessionStore store, SettingsService settings)
     {
+        _store = store;
+        _settings = settings;
         InitializeComponent();
         ChatList.ApplyTemplate();
         ChatScroll = (ScrollViewer)ChatList.Template.FindName("ChatScroll", ChatList);
-        _settings = new SettingsService(_store.Home);
         _workspaces = new WorkspaceService(_store.Home);
         _manager = new SessionManager(_store, _settings);
         _vm = new MainViewModel(_manager, _store, _settings, _workspaces);
         DataContext = _vm;
+        PendingImageList.ItemsSource = PendingImages;
+        PendingImages.CollectionChanged += (_, _) =>
+        {
+            SaveInputDraft();
+            UpdateComposerPlaceholder();
+        };
+        DataObject.AddPastingHandler(InputBox, InputBox_Pasting);
         App.ApplyTheme(_settings.Current.Theme);
 
         // sendKey 设置变更（设置窗口保存 / 其他 Update 路径）即时刷新发送按钮提示。
@@ -298,7 +322,7 @@ public partial class MainWindow : Window
 
     private void NewSession_Click(object sender, RoutedEventArgs e) => _vm.NewSession();
 
-    private void DeleteRow_Click(object sender, RoutedEventArgs e)
+    private async void DeleteRow_Click(object sender, RoutedEventArgs e)
     {
         e.Handled = true;
         if (sender is not FrameworkElement { DataContext: SessionRowVm row }) return;
@@ -307,7 +331,7 @@ public partial class MainWindow : Window
             // 会话没了，草稿一并丢弃；owner 置空避免切换通知把当前文本存回已删会话。
             _inputDrafts.Remove(row.Id);
             if (_inputDraftOwner == row.Id) _inputDraftOwner = null;
-            _vm.DeleteSession(row.Id);
+            await _vm.DeleteSession(row.Id);
         }
     }
 
@@ -451,7 +475,25 @@ public partial class MainWindow : Window
         // IME 组词中的回车是 Key.ImeProcessed，不等于 Enter，天然不会误发送。
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
 
-        // / 技能补全浮层打开时优先接管按键：↑↓ 选择、Enter/Tab 确认、Esc 关闭。
+        if (key == Key.V && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            try
+            {
+                if (Clipboard.GetDataObject() is { } clipboard && TryPasteImages(clipboard, clipboardFallback: true))
+                {
+                    e.Handled = true;
+                    return;
+                }
+            }
+            catch (Exception ex) when (ex is COMException or ExternalException)
+            {
+                _vm.Toast($"无法读取剪贴板：{ex.Message}", true);
+                e.Handled = true;
+                return;
+            }
+        }
+
+        // / 技能补全浮层打开时优先接管按键：↑↓ 选择、Enter/Tab 确认，Esc 关闭。
         // Enter 在浮层打开时不发送（无论 sendKey 设置如何）。
         if (SkillPopup.IsOpen)
         {
@@ -513,18 +555,19 @@ public partial class MainWindow : Window
     /// <summary>Esc 关闭后记住当时的 token，避免 TextChanged 立即重开；token 变化后自动复位。</summary>
     private string? _slashDismissedToken;
 
-    /// <summary>行首 / 且光标仍在首个 token 内时返回过滤前缀（可为空串）；否则 null。
-    /// 行中出现的 /、已输入空白（开始写补充说明）都不触发。</summary>
+    /// <summary>光标所在 / 词元（前后以空白或行首行尾为界）的过滤前缀（可为空串）；否则 null。
+    /// 支持行中触发：如「帮我 /co」中 / 独立成词即补全；/ 非词首（如 abc/def）不触发；
+    /// 已输入空白（开始写补充说明）即光标离开 / 词元，不触发。</summary>
     private string? CurrentSlashToken()
     {
         var text = InputBox.Text;
-        if (text.Length == 0 || text[0] != '/') return null;
-        var uptoCaret = text[..Math.Min(InputBox.CaretIndex, text.Length)];
-        // 设置 Text 会同步触发 TextChanged 且光标瞬时为 0（如补全确认时），
-        // 此时 uptoCaret 为空串，不能再切 [1..]，否则 ArgumentOutOfRangeException。
-        if (uptoCaret.Length < 1) return null;
-        if (uptoCaret.Any(char.IsWhiteSpace)) return null;
-        return uptoCaret[1..];
+        if (text.Length == 0) return null;
+        // 设置 Text 会同步触发 TextChanged 且光标瞬时为 0（如补全确认时），此时词元为空，返回 null。
+        var caret = Math.Clamp(InputBox.CaretIndex, 0, text.Length);
+        var start = caret;
+        while (start > 0 && !char.IsWhiteSpace(text[start - 1])) start--;
+        if (start >= caret || text[start] != '/') return null;
+        return text[(start + 1)..caret];
     }
 
     /// <summary>会话切换时交换输入框草稿：旧会话的文本+光标存入字典，新会话的草稿恢复。
@@ -532,39 +575,55 @@ public partial class MainWindow : Window
     /// 此时 _vm.CurrentId 已是新会话，_inputDraftOwner 还记着旧会话。</summary>
     private void SwapInputDraft()
     {
-        if (_inputDraftOwner is { } old)
-        {
-            if (InputBox.Text.Length > 0)
-                _inputDrafts[old] = (InputBox.Text, InputBox.CaretIndex);
-            else
-                _inputDrafts.Remove(old);
-        }
+        SaveInputDraft();
         _inputDraftOwner = _vm.CurrentId;
         var draft = _vm.CurrentId is { } id && _inputDrafts.TryGetValue(id, out var d)
-            ? d : (Text: "", Caret: 0);
+            ? d : (Text: "", Caret: 0, Images: Array.Empty<ImageAttachmentRef>());
         _restoringDraft = true;
         try
         {
             InputBox.Text = draft.Text;
             InputBox.CaretIndex = Math.Min(draft.Caret, InputBox.Text.Length);
+            PendingImages.Clear();
+            foreach (var image in draft.Images)
+            {
+                try { PendingImages.Add(CreatePendingImage(image)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { _vm.Toast("草稿中的一张图片已丢失。", true); }
+            }
         }
         finally { _restoringDraft = false; }
-        // 恢复的草稿若以 / 开头，TextChanged 里被抑制的补全在这里重新评估。
+        UpdateComposerPlaceholder();
         InputBox_TextChanged(InputBox, null!);
+    }
+
+    private void SaveInputDraft()
+    {
+        if (_restoringDraft || _inputDraftOwner is not { } owner) return;
+        var images = PendingImages.Select(image => image.Attachment).ToList();
+        if (InputBox.Text.Length > 0 || images.Count > 0)
+            _inputDrafts[owner] = (InputBox.Text, InputBox.CaretIndex, images);
+        else
+            _inputDrafts.Remove(owner);
+    }
+
+    private void UpdateComposerPlaceholder()
+    {
+        InputPlaceholder.Visibility = InputBox.Text.Length == 0 && PendingImages.Count == 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        InputPlaceholder.Text = PendingImages.Count > 0
+            ? "添加图片说明（可选）…"
+            : "给 MyAgent 发送消息…";
     }
 
     private void InputBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         // 恢复草稿过程中的瞬时文本变化不参与 / 补全判定（光标可能还在 0）。
         if (_restoringDraft) return;
-        // 实时保存草稿：即使未经会话切换（如崩溃前），字典里也始终是最新文本。
-        if (_inputDraftOwner is { } owner)
-        {
-            if (InputBox.Text.Length > 0)
-                _inputDrafts[owner] = (InputBox.Text, InputBox.CaretIndex);
-            else
-                _inputDrafts.Remove(owner);
-        }
+        // 实时保存草稿：即使未经会话切换（如崩溃前），字典里也始终是最新内容。
+        SaveInputDraft();
+        UpdateComposerPlaceholder();
         var token = CurrentSlashToken();
         if (token is null)
         {
@@ -628,13 +687,239 @@ public partial class MainWindow : Window
             CloseSkillPopup();
             return;
         }
-        InputBox.Text = "/" + row.Name + " ";
-        InputBox.CaretIndex = InputBox.Text.Length;
+        var text = InputBox.Text;
+        var caret = Math.Clamp(InputBox.CaretIndex, 0, text.Length);
+        var start = caret;
+        while (start > 0 && !char.IsWhiteSpace(text[start - 1])) start--;
+        if (start < caret && text[start] == '/')
+        {
+            // 行内确认：只替换光标所在的 / 词元，保留前后已输入内容。
+            InputBox.Text = text[..start] + "/" + row.Name + " " + text[caret..];
+            InputBox.CaretIndex = start + row.Name.Length + 2;
+        }
+        else
+        {
+            // 兜底（光标已不在 / 词元上）：整框替换，保持行首旧行为。
+            InputBox.Text = "/" + row.Name + " ";
+            InputBox.CaretIndex = InputBox.Text.Length;
+        }
         CloseSkillPopup();
         InputBox.Focus();
     }
 
     private void CloseSkillPopup() => SkillPopup.IsOpen = false;
+
+    private void InputBox_Pasting(object sender, DataObjectPastingEventArgs e)
+    {
+        if (TryPasteImages(e.DataObject, clipboardFallback: !e.IsDragDrop))
+            e.CancelCommand();
+    }
+
+    private bool TryPasteImages(IDataObject data, bool clipboardFallback)
+    {
+        try
+        {
+            var found = TryAddDataObjectImages(data);
+            if (!found && clipboardFallback && Clipboard.ContainsImage() && Clipboard.GetImage() is { } clipboardImage)
+            {
+                found = true;
+                AddNormalizedImage(ImageNormalizer.FromClipboard(clipboardImage), "粘贴的图片");
+            }
+            if (!found) return false;
+            if (!data.GetDataPresent(DataFormats.FileDrop) &&
+                data.GetDataPresent(DataFormats.UnicodeText) &&
+                data.GetData(DataFormats.UnicodeText) is string text)
+                InputBox.SelectedText = text;
+            return true;
+        }
+        catch (Exception ex) when (ex is COMException or ExternalException or InvalidDataException or NotSupportedException or FileFormatException)
+        {
+            _vm.Toast($"无法添加图片：{ex.Message}", true);
+            return true;
+        }
+    }
+
+    private bool TryAddDataObjectImages(IDataObject data)
+    {
+        if (data.GetDataPresent(DataFormats.FileDrop) && data.GetData(DataFormats.FileDrop) is string[] paths)
+        {
+            var imagePaths = paths.Where(IsImagePath).ToArray();
+            if (imagePaths.Length > 0)
+            {
+                AddImageFiles(imagePaths);
+                return true;
+            }
+        }
+
+        foreach (var format in new[] { "PNG", "image/png" })
+        {
+            if (!data.GetDataPresent(format) || GetClipboardBytes(data.GetData(format)) is not { } png) continue;
+            AddNormalizedImage(ImageNormalizer.FromFile(png), "粘贴的图片");
+            return true;
+        }
+
+        var bitmap = (data.GetDataPresent(DataFormats.Bitmap) ? data.GetData(DataFormats.Bitmap) : null)
+            ?? (data.GetDataPresent(DataFormats.Dib) ? data.GetData(DataFormats.Dib) : null);
+        if (bitmap is BitmapSource source)
+        {
+            AddNormalizedImage(ImageNormalizer.FromClipboard(source), "粘贴的图片");
+            return true;
+        }
+        if (data.GetDataPresent(DataFormats.Dib) &&
+            GetClipboardBytes(data.GetData(DataFormats.Dib)) is { } dib)
+        {
+            AddNormalizedImage(ImageNormalizer.FromClipboard(ClipboardImageDecoder.FromDib(dib)), "粘贴的图片");
+            return true;
+        }
+        return false;
+    }
+
+    private static byte[]? GetClipboardBytes(object? value) => value switch
+    {
+        byte[] bytes => bytes,
+        MemoryStream stream => stream.ToArray(),
+        _ => null,
+    };
+
+    private void InputCard_PreviewDragOver(object sender, DragEventArgs e)
+    {
+        if (!HasImageFiles(e.Data)) return;
+        e.Effects = DragDropEffects.Copy;
+        e.Handled = true;
+    }
+
+    private void InputCard_PreviewDrop(object sender, DragEventArgs e)
+    {
+        if (!HasImageFiles(e.Data)) return;
+        if (e.Data.GetData(DataFormats.FileDrop) is string[] paths)
+            AddImageFiles(paths.Where(IsImagePath));
+        e.Handled = true;
+    }
+
+    private static bool HasImageFiles(IDataObject data) =>
+        data.GetDataPresent(DataFormats.FileDrop) &&
+        data.GetData(DataFormats.FileDrop) is string[] paths &&
+        paths.Any(IsImagePath);
+
+    private static bool IsImagePath(string path) =>
+        Path.GetExtension(path).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".gif" or ".bmp";
+
+    private void AddImageFiles(IEnumerable<string> paths)
+    {
+        foreach (var path in paths)
+        {
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    _vm.Toast("图片文件不存在。", true);
+                    continue;
+                }
+                var length = new FileInfo(path).Length;
+                if (length == 0 || length > 20 * 1024 * 1024)
+                {
+                    _vm.Toast($"{Path.GetFileName(path)} 超过 20MB 或为空。", true);
+                    continue;
+                }
+                AddNormalizedImage(ImageNormalizer.FromFile(File.ReadAllBytes(path)), Path.GetFileName(path));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or NotSupportedException or FileFormatException)
+            {
+                _vm.Toast($"无法添加 {Path.GetFileName(path)}：{ex.Message}", true);
+            }
+        }
+    }
+
+    private void AddNormalizedImage(NormalizedImage image, string name)
+    {
+        if (PendingImages.Count >= 6)
+        {
+            _vm.Toast("每条消息最多添加 6 张图片。", true);
+            return;
+        }
+        var attachment = _vm.SaveImage(image.Bytes, image.MediaType, image.Width, image.Height, name);
+        if (PendingImages.Any(pending => pending.Attachment.Id == attachment.Id)) return;
+        PendingImages.Add(CreatePendingImage(attachment));
+    }
+
+    private PendingImageVm CreatePendingImage(ImageAttachmentRef attachment)
+    {
+        var path = _vm.GetImagePath(attachment);
+        var bitmap = new BitmapImage();
+        bitmap.BeginInit();
+        bitmap.CacheOption = BitmapCacheOption.OnLoad;
+        bitmap.DecodePixelWidth = 100;
+        bitmap.UriSource = new Uri(path);
+        bitmap.EndInit();
+        bitmap.Freeze();
+        return new PendingImageVm(
+            attachment,
+            attachment.Name ?? "图片",
+            $"{attachment.Width}×{attachment.Height} · {Math.Max(1, attachment.Bytes / 1024)}KB",
+            bitmap);
+    }
+
+    private void PreviewImage_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is not FrameworkElement element) return;
+        string? path = null;
+        ImageSource? fallback = null;
+        var name = "图片";
+        switch (element.DataContext)
+        {
+            case PendingImageVm pending:
+                path = _vm.GetImagePath(pending.Attachment);
+                fallback = pending.Preview;
+                name = pending.Name;
+                break;
+            case ChatImageVm chat:
+                path = chat.Path;
+                fallback = chat.Preview;
+                name = chat.Name;
+                break;
+            default:
+                return;
+        }
+
+        ImageSource? source = null;
+        if (path is not null)
+        {
+            try { source = LoadFullPreview(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or FileFormatException)
+            { source = fallback; }
+        }
+        source ??= fallback;
+        if (source is null)
+        {
+            _vm.Toast("图片无法预览或已丢失。", true);
+            return;
+        }
+        ImagePreviewTitle.Text = name;
+        ImagePreviewImage.Source = source;
+        ImagePreviewPopup.PlacementTarget = this;
+        ImagePreviewPopup.IsOpen = true;
+    }
+
+    private static ImageSource LoadFullPreview(string path)
+    {
+        var bitmap = new BitmapImage();
+        bitmap.BeginInit();
+        bitmap.CacheOption = BitmapCacheOption.OnLoad;
+        bitmap.DecodePixelWidth = 1400;
+        bitmap.UriSource = new Uri(path);
+        bitmap.EndInit();
+        bitmap.Freeze();
+        return bitmap;
+    }
+
+    private void CloseImagePreview_Click(object sender, RoutedEventArgs e) => ImagePreviewPopup.IsOpen = false;
+
+    private void RemovePendingImage_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: PendingImageVm image })
+            PendingImages.Remove(image);
+    }
 
     private void SendOrCancel()
     {
@@ -645,11 +930,14 @@ public partial class MainWindow : Window
         }
         CloseSkillPopup();
         var text = InputBox.Text;
-        if (string.IsNullOrWhiteSpace(text)) return;
+        var images = PendingImages.Select(image => image.Attachment).ToList();
+        if (string.IsNullOrWhiteSpace(text) && images.Count == 0) return;
         // 用户主动发送消息：无论之前滚到哪里，都恢复贴底跟随，立即看到自己的消息与回复。
         _nearBottom = true;
-        _vm.Send(text);
+        _vm.Send(text, images);
         InputBox.Clear();
+        PendingImages.Clear();
+        SaveInputDraft();
         // 已发送的文本不再作为草稿保留（含 Send 内部新建会话导致 owner 变化的情况）。
         if (_inputDraftOwner is { } sent) _inputDrafts.Remove(sent);
         if (_vm.CurrentId is { } cur) _inputDrafts.Remove(cur);

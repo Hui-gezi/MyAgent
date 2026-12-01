@@ -1,4 +1,4 @@
-﻿using MyAgent.Approval;
+using MyAgent.Approval;
 using MyAgent.Core;
 using MyAgent.Sandbox;
 
@@ -44,8 +44,8 @@ public sealed class PermissionPresetService(SandboxPolicyService sandboxPolicy, 
     /// <summary>The advertised preset names in declaration order.</summary>
     public IReadOnlyList<string> Names => [.. _presets.Keys];
 
-    /// <summary>The preset selected as the default for future sessions (settings override or inferred).</summary>
-    public string DefaultPreset { get; set; } = "workspace-write";
+    /// <summary>The explicitly selected preset for future sessions; null infers it from sandbox/approval defaults.</summary>
+    public string? DefaultPreset { get; set; }
 
     /// <summary>The knob state folded from the session log: last seen value of each knob event.</summary>
     private sealed record KnobState(string? Preset, SandboxMode? Sandbox, ApprovalPolicy? Approval, bool Seeded);
@@ -157,9 +157,9 @@ public sealed class PermissionPresetService(SandboxPolicyService sandboxPolicy, 
     public void PinInitialPermission(Session session)
     {
         var state = Fold(session);
-        if (state.Preset is null && state.Sandbox is null && state.Approval is null && !state.Seeded)
+        if (state.Preset is null && state.Sandbox is null && state.Approval is null && !state.Seeded &&
+            DefaultPreset is { Length: > 0 } name)
         {
-            var name = DefaultPreset;
             var spec = Resolve(name);
             session.Append(SessionEventTypes.PermissionPreset, new { preset = name });
             SandboxPolicyService.SetMode(session, spec.Sandbox);

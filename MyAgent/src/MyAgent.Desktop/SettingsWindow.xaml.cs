@@ -1,11 +1,21 @@
-﻿using System.Windows;
+﻿using System.Diagnostics;
+using System.IO;
+using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using MyAgent.App;
 
 namespace MyAgent.Desktop;
 
 public partial class SettingsWindow : Window
 {
     private readonly MainViewModel _vm;
+    private readonly Dictionary<string, ProviderProfile> _providers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _enabledProviderIds = new(StringComparer.OrdinalIgnoreCase);
+    private string _activeProviderId = "mock";
+
+    private sealed record ProviderListRow(
+        string Id, string Name, string Model, string ProtocolLabel, bool IsEnabled, string StatusText, bool CanDisable);
 
     public SettingsWindow(MainViewModel vm)
     {
@@ -16,28 +26,22 @@ public partial class SettingsWindow : Window
         _vm.Mcp.Changed += OnMcpFleetChanged;
         Closed += (_, _) => _vm.Mcp.Changed -= OnMcpFleetChanged;
         var settings = vm.Settings;
-
-        foreach (ComboBoxItem item in ProviderBox.Items)
+        _activeProviderId = settings.Provider;
+        foreach (var (id, profile) in settings.ProviderProfiles)
+            _providers[id] = CopyProfile(profile);
+        if (_providers.Count == 0)
         {
-            if ((string)item.Tag == settings.Provider)
-            {
-                ProviderBox.SelectedItem = item;
-                break;
-            }
+            var profile = new ProviderProfile { Name = settings.ActiveName, Protocol = settings.ActiveProtocol };
+            _providers[_activeProviderId] = profile;
         }
-        ApiKeyBox.Password = settings.ApiKey;
-        BaseUrlBox.Text = settings.BaseUrl;
-        ThinkingBox.IsChecked = settings.Thinking;
-        ContextWindowBox.Text = settings.ContextWindow.ToString();
-        MaxOutputTokensBox.Text = settings.MaxOutputTokens.ToString();
-        foreach (ComboBoxItem item in EffortBox.Items)
+        foreach (var id in settings.EnabledProviders)
         {
-            if ((string)item.Content == settings.Effort)
-            {
-                EffortBox.SelectedItem = item;
-                break;
-            }
+            if (_providers.ContainsKey(id)) _enabledProviderIds.Add(id);
         }
+        if (_enabledProviderIds.Count == 0) _enabledProviderIds.Add(_activeProviderId);
+        if (!_providers.ContainsKey(_activeProviderId) || !_enabledProviderIds.Contains(_activeProviderId))
+            _activeProviderId = _enabledProviderIds.First();
+        RefreshProviderList();
         foreach (ComboBoxItem item in ThemeBox.Items)
         {
             if ((string)item.Tag == settings.Theme)
@@ -83,97 +87,154 @@ public partial class SettingsWindow : Window
         }
         SandboxModeBox.SelectedItem ??= SandboxModeBox.Items[1];
         SandboxRootsBox.Text = string.Join(Environment.NewLine, settings.SandboxWritableRoots);
-        RefreshModels(settings.Model);
+        RefreshMemoryInfo();
     }
 
-    private bool _apiKeyVisible;
-
-    /// <summary>当前输入的 API Key（无论显示/隐藏状态）。</summary>
-    private string CurrentApiKey => _apiKeyVisible ? ApiKeyPlainBox.Text : ApiKeyBox.Password;
-
-    private void ToggleApiKey_Click(object sender, RoutedEventArgs e)
+    private static ProviderProfile CopyProfile(ProviderProfile profile) => new()
     {
-        _apiKeyVisible = !_apiKeyVisible;
-        if (_apiKeyVisible)
+        Name = profile.Name,
+        Protocol = profile.Protocol,
+        ApiKey = profile.ApiKey,
+        BaseUrl = profile.BaseUrl,
+        Model = profile.Model,
+        ModelCatalog = [.. profile.ModelCatalog],
+        Thinking = profile.Thinking,
+        ContextWindow = profile.ContextWindow,
+        MaxOutputTokens = profile.MaxOutputTokens,
+        Effort = profile.Effort,
+    };
+
+    private static string ProtocolLabel(string protocol) => protocol switch
+    {
+        "anthropic" => "Anthropic",
+        "mock" => "Mock",
+        _ => "OpenAI Compatible",
+    };
+
+    private void RefreshProviderList()
+    {
+        ProviderList.ItemsSource = _providers
+            .OrderBy(pair => pair.Key == _activeProviderId ? 0 : 1)
+            .ThenBy(pair => _enabledProviderIds.Contains(pair.Key) ? 0 : 1)
+            .ThenBy(pair => pair.Value.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(pair => new ProviderListRow(
+                pair.Key,
+                pair.Value.Name,
+                string.IsNullOrWhiteSpace(pair.Value.Model) ? "未选择模型" : pair.Value.Model,
+                ProtocolLabel(pair.Value.Protocol),
+                _enabledProviderIds.Contains(pair.Key),
+                _enabledProviderIds.Contains(pair.Key) ? "已启用" : "未启用",
+                _enabledProviderIds.Contains(pair.Key) && _enabledProviderIds.Count > 1))
+            .ToList();
+        ProviderList.Items.Refresh();
+    }
+
+    private void EditProvider_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string id }) EditProvider(id);
+    }
+
+    private void ProviderMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button button) return;
+        ProviderActionPopup.DataContext = button.DataContext;
+        ProviderActionPopup.PlacementTarget = this;
+        var anchor = button.TranslatePoint(new Point(0, button.ActualHeight), this);
+        ProviderActionPopup.HorizontalOffset = anchor.X + button.ActualWidth - ProviderActionPopup.Width;
+        ProviderActionPopup.VerticalOffset = anchor.Y + 6;
+        ProviderActionPopup.IsOpen = true;
+    }
+
+    private void EditProviderMenu_Click(object sender, RoutedEventArgs e)
+    {
+        ProviderActionPopup.IsOpen = false;
+        if (sender is FrameworkElement { Tag: string id }) EditProvider(id);
+    }
+
+    private void DeleteProviderMenu_Click(object sender, RoutedEventArgs e)
+    {
+        ProviderActionPopup.IsOpen = false;
+        if (sender is not FrameworkElement { Tag: string id } ||
+            !_providers.TryGetValue(id, out var provider)) return;
+        if (ConfirmWindow.Ask(
+            this,
+            "删除模型配置",
+            $"确定删除「{provider.Name}」吗？此操作在设置页保存后生效。",
+            "删除",
+            danger: true))
+            DeleteProvider(id);
+    }
+
+    private void EditProvider(string id)
+    {
+        if (!_providers.TryGetValue(id, out var provider)) return;
+        var dialog = new ModelConfigWindow(CopyProfile(provider), false, _providers.Values.Select(p => p.Name)) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        if (dialog.DeleteRequested)
         {
-            ApiKeyPlainBox.Text = ApiKeyBox.Password;
-            ApiKeyPlainBox.Visibility = Visibility.Visible;
-            ApiKeyBox.Visibility = Visibility.Collapsed;
-            ToggleApiKeyBtn.Content = "隐藏";
-            ApiKeyPlainBox.Focus();
-            ApiKeyPlainBox.CaretIndex = ApiKeyPlainBox.Text.Length;
+            DeleteProvider(id);
+            return;
+        }
+        if (dialog.Profile is { } profile)
+        {
+            _providers[id] = profile;
+            RefreshProviderList();
+        }
+    }
+
+    private void ToggleProviderEnabled_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: string id } || !_providers.ContainsKey(id)) return;
+        if (_enabledProviderIds.Contains(id))
+        {
+            if (_enabledProviderIds.Count == 1)
+            {
+                _vm.Toast("至少需要启用一个模型。", true);
+                RefreshProviderList();
+                return;
+            }
+            _enabledProviderIds.Remove(id);
+            if (_activeProviderId == id)
+                _activeProviderId = _enabledProviderIds.First();
         }
         else
         {
-            ApiKeyBox.Password = ApiKeyPlainBox.Text;
-            ApiKeyBox.Visibility = Visibility.Visible;
-            ApiKeyPlainBox.Visibility = Visibility.Collapsed;
-            ToggleApiKeyBtn.Content = "显示";
-            ApiKeyBox.Focus();
+            _enabledProviderIds.Add(id);
         }
+        RefreshProviderList();
     }
 
-    private string SelectedProvider =>
-        (ProviderBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "mock";
-
-    private void RefreshModels(string? selected)
+    private void AddProvider_Click(object sender, RoutedEventArgs e)
     {
-        ModelBox.Items.Clear();
-        var settings = _vm.Settings;
-        var models = settings.ModelCatalogProvider == SelectedProvider && settings.ModelCatalog.Count > 0
-            ? settings.ModelCatalog.Select(id => (Id: id, Name: id)).ToList()
-            : DefaultModels(SelectedProvider);
-        foreach (var (id, name) in models)
-            ModelBox.Items.Add(new ModelOptionVm { Id = id, Name = name });
-        ModelBox.SelectedValue = models.FirstOrDefault(m => m.Id == selected).Id ?? models[0].Id;
-    }
-
-    private static List<(string Id, string Name)> DefaultModels(string provider) => provider switch
-    {
-        "openai-compat" => [("deepseek-chat", "Chat"), ("deepseek-reasoner", "Reasoner")],
-        "mock" => [("mock", "Mock (keyless demo)")],
-        _ => [(MyAgent.Llm.ModelIds.Flash, "Flash"), (MyAgent.Llm.ModelIds.V4Pro, "V4 Pro")],
-    };
-
-    private void Provider_Changed(object sender, SelectionChangedEventArgs e)
-    {
-        if (ModelBox is not null) RefreshModels(null);
-        if (ModelListStatus is not null) SetModelStatus("", false);
-    }
-
-    private async void FetchModels_Click(object sender, RoutedEventArgs e)
-    {
-        if (SelectedProvider == "mock")
+        var draft = new ProviderProfile
         {
-            SetModelStatus("Mock 服务商使用内置模型，无需获取。", false);
+            Name = "新模型",
+            Protocol = "openai-compat",
+            Model = "deepseek-chat",
+        };
+        var dialog = new ModelConfigWindow(draft, true, _providers.Values.Select(p => p.Name)) { Owner = this };
+        if (dialog.ShowDialog() != true || dialog.Profile is not { } profile) return;
+        var id = $"provider-{Guid.NewGuid():N}";
+        _providers[id] = profile;
+        _enabledProviderIds.Add(id);
+        _activeProviderId = id;
+        RefreshProviderList();
+    }
+
+    private void DeleteProvider(string id)
+    {
+        if (!_providers.ContainsKey(id)) return;
+        if (_providers.Count == 1)
+        {
+            _vm.Toast("至少需要保留一个模型配置。", true);
             return;
         }
-        FetchModelsBtn.IsEnabled = false;
-        SetModelStatus("正在获取模型列表…", false);
-        try
-        {
-            var models = await MyAgent.Llm.RemoteModelList.FetchAsync(SelectedProvider, BaseUrlBox.Text, CurrentApiKey);
-            var selected = ModelBox.SelectedValue as string;
-            ModelBox.Items.Clear();
-            foreach (var model in models)
-                ModelBox.Items.Add(new ModelOptionVm { Id = model.Id, Name = model.Name });
-            ModelBox.SelectedValue = models.Any(m => m.Id == selected) ? selected : models[0].Id;
-            SetModelStatus($"已获取 {models.Count} 个模型，保存后生效。", false);
-        }
-        catch (Exception ex)
-        {
-            SetModelStatus(ex.Message, true);
-        }
-        finally
-        {
-            FetchModelsBtn.IsEnabled = true;
-        }
-    }
-
-    private void SetModelStatus(string text, bool isError)
-    {
-        ModelListStatus.Text = text;
-        ModelListStatus.SetResourceReference(ForegroundProperty, isError ? "Danger" : "TextTertiary");
+        _providers.Remove(id);
+        _enabledProviderIds.Remove(id);
+        if (_activeProviderId == id || !_providers.ContainsKey(_activeProviderId))
+            _activeProviderId = _enabledProviderIds.FirstOrDefault() ?? _providers.Keys.First();
+        if (_enabledProviderIds.Count == 0) _enabledProviderIds.Add(_activeProviderId);
+        RefreshProviderList();
     }
 
     private void NavModel_Click(object sender, RoutedEventArgs e)
@@ -223,6 +284,13 @@ public partial class SettingsWindow : Window
         RefreshMcpList();
     }
 
+    private void NavMemory_Click(object sender, RoutedEventArgs e)
+    {
+        ShowPanel(MemoryPanel);
+        SelectNav(NavMemory);
+        RefreshMemoryInfo();
+    }
+
     private void ShowPanel(FrameworkElement visible)
     {
         ModelPanel.Visibility = ReferenceEquals(visible, ModelPanel) ? Visibility.Visible : Visibility.Collapsed;
@@ -232,6 +300,7 @@ public partial class SettingsWindow : Window
         ArchivePanel.Visibility = ReferenceEquals(visible, ArchivePanel) ? Visibility.Visible : Visibility.Collapsed;
         SkillsPanel.Visibility = ReferenceEquals(visible, SkillsPanel) ? Visibility.Visible : Visibility.Collapsed;
         McpPanel.Visibility = ReferenceEquals(visible, McpPanel) ? Visibility.Visible : Visibility.Collapsed;
+        MemoryPanel.Visibility = ReferenceEquals(visible, MemoryPanel) ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>切换左侧导航选中态：选中项 Tag="selected"，模板触发器据此更新背景与前景色。</summary>
@@ -244,6 +313,7 @@ public partial class SettingsWindow : Window
         NavArchive.Tag = ReferenceEquals(selected, NavArchive) ? "selected" : null;
         NavSkills.Tag = ReferenceEquals(selected, NavSkills) ? "selected" : null;
         NavMcp.Tag = ReferenceEquals(selected, NavMcp) ? "selected" : null;
+        NavMemory.Tag = ReferenceEquals(selected, NavMemory) ? "selected" : null;
     }
 
     /* ===== 技能页：安装目录（独立于数据目录）+ 技能列表 ===== */
@@ -468,12 +538,12 @@ public partial class SettingsWindow : Window
         RefreshArchive();
     }
 
-    private void ArchiveDelete_Click(object sender, RoutedEventArgs e)
+    private async void ArchiveDelete_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { DataContext: ArchiveRow row }) return;
         if (ConfirmWindow.Ask(this, "删除会话", $"删除归档会话「{row.Title}」？删除后不可恢复。", "删除", danger: true))
         {
-            _vm.DeleteSession(row.Id);
+            await _vm.DeleteSession(row.Id);
             RefreshArchive();
         }
     }
@@ -614,33 +684,69 @@ public partial class SettingsWindow : Window
 
     private void Save_Click(object sender, RoutedEventArgs e)
     {
-        _vm.UpdateSettings(new
+        foreach (var (id, profile) in _providers)
         {
-            provider = SelectedProvider,
-            apiKey = CurrentApiKey,
-            baseUrl = BaseUrlBox.Text,
-            model = (ModelBox.SelectedValue as string) ?? _vm.Settings.Model,
-            thinking = ThinkingBox.IsChecked == true,
-            contextWindow = int.TryParse(ContextWindowBox.Text.Trim(), out var window) && window >= 8192
-                ? window
-                : _vm.Settings.ContextWindow,
-            maxOutputTokens = int.TryParse(MaxOutputTokensBox.Text.Trim(), out var outputTokens) && outputTokens >= 256
-                ? outputTokens
-                : _vm.Settings.MaxOutputTokens,
-            effort = (EffortBox.SelectedItem as ComboBoxItem)?.Content as string ?? "high",
-            theme = (ThemeBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "system",
-            performanceUsage = (PerformanceUsageBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "detailed",
-            sendKey = (SendKeyBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "enter",
-            modelCatalog = ModelBox.Items.OfType<ModelOptionVm>().Select(m => m.Id).ToList(),
-            modelCatalogProvider = SelectedProvider,
-            permissionPreset = (PermissionPresetBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "workspace-write",
-            sandboxMode = (SandboxModeBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "workspace-write",
-            sandboxWritableRoots = SandboxRootsBox.Text
-                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(l => l.TrimEnd('\r'))
-                .Where(l => l.Length > 0)
-                .ToList(),
-        });
+            if (string.IsNullOrWhiteSpace(profile.Name) || string.IsNullOrWhiteSpace(profile.Model))
+            {
+                _vm.Toast("每个模型配置都需要名称和模型。", true);
+                return;
+            }
+            if (!MyAgent.App.HarnessSettings.IsSupportedProtocol(profile.Protocol) ||
+                profile.ContextWindow < 8192 || profile.MaxOutputTokens < 256)
+            {
+                _vm.Toast("模型协议、上下文窗口或最大输出 tokens 不合法。", true);
+                return;
+            }
+        }
+        var duplicateName = _providers.Values
+            .GroupBy(profile => profile.Name, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(group => group.Count() > 1);
+        if (duplicateName is not null)
+        {
+            _vm.Toast($"配置名称「{duplicateName.Key}」重复，请使用不同名称区分模型。", true);
+            return;
+        }
+        if (_enabledProviderIds.Count == 0 || !_providers.ContainsKey(_activeProviderId) ||
+            !_enabledProviderIds.Contains(_activeProviderId))
+        {
+            _vm.Toast("请至少启用一个模型，并选择有效的当前配置。", true);
+            return;
+        }
+        var active = _providers[_activeProviderId];
+        var enabledProviders = _providers.Keys.Where(_enabledProviderIds.Contains).ToList();
+        try
+        {
+            _vm.UpdateSettings(new
+            {
+                provider = _activeProviderId,
+                enabledProviders,
+                providerProfiles = _providers,
+                apiKey = active.ApiKey,
+                baseUrl = active.BaseUrl,
+                model = active.Model,
+                thinking = active.Thinking,
+                contextWindow = active.ContextWindow,
+                maxOutputTokens = active.MaxOutputTokens,
+                effort = active.Effort,
+                theme = (ThemeBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "system",
+                performanceUsage = (PerformanceUsageBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "detailed",
+                sendKey = (SendKeyBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "enter",
+                modelCatalog = active.ModelCatalog,
+                modelCatalogProvider = _activeProviderId,
+                permissionPreset = (PermissionPresetBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "workspace-write",
+                sandboxMode = (SandboxModeBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "workspace-write",
+                sandboxWritableRoots = SandboxRootsBox.Text
+                    .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(l => l.TrimEnd('\r'))
+                    .Where(l => l.Length > 0)
+                    .ToList(),
+            });
+        }
+        catch (Exception ex)
+        {
+            _vm.Toast($"保存失败：{ex.Message}", true);
+            return;
+        }
         DialogResult = true;
         Close();
     }
@@ -1048,4 +1154,107 @@ public partial class SettingsWindow : Window
         }
         return result;
     }
+
+    /* ===== 记忆页：截图风格的分区卡片（开关 / 全局行 / 全部项目行） ===== */
+
+    private sealed record MemoryScopeRowVm(string Label, string Directory, string Info);
+
+    private static string MemoryInfo(int count, DateTimeOffset? last) =>
+        $"{count} 个记忆文件 · 更新于 {(last is { } time ? time.ToString("MM月dd日 HH:mm") : "—")}";
+
+    private void RefreshMemoryInfo()
+    {
+        var settings = _vm.Settings;
+        // 记忆开关显示的是有效状态（总开关 && 分开关）；静态指令各自独立。
+        GlobalMemoryToggle.IsChecked = settings.IsGlobalMemoryEnabled;
+        ProjectMemoryToggle.IsChecked = settings.IsProjectMemoryEnabled;
+        GlobalInstructionsToggle.IsChecked = settings.GlobalInstructionsEnabled;
+        ProjectInstructionsToggle.IsChecked = settings.ProjectInstructionsEnabled;
+        GlobalMemoryCard.Opacity = settings.IsGlobalMemoryEnabled ? 1 : 0.55;
+        ProjectMemoryCard.Opacity = settings.IsProjectMemoryEnabled ? 1 : 0.55;
+
+        var global = _vm.Memory.Snapshot(_vm.CurrentMemoryCwd)[0];
+        GlobalMemoryInfo.Text = MemoryInfo(global.FileCount, global.LastModified);
+        GlobalMemoryCard.ToolTip = global.Directory;
+
+        var projects = _vm.Memory.ProjectScopes()
+            .Select(info => new MemoryScopeRowVm(
+                info.Label, info.Directory, MemoryInfo(info.FileCount, info.LastModified)))
+            .ToList();
+        ProjectMemoryList.ItemsSource = projects;
+        ProjectMemoryEmpty.Visibility = projects.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void MemoryToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ToggleButton { Name: { } name } toggle) return;
+        var on = toggle.IsChecked == true;
+        try
+        {
+            switch (name)
+            {
+                case "GlobalMemoryToggle":
+                    // 打开任一分开关时同时打开兼容用的总开关；关闭分开关不动总开关，
+                    // 这样另一个作用域仍然可用。
+                    _vm.UpdateSettings(new { globalMemoryEnabled = on, memoryEnabled = true });
+                    break;
+                case "ProjectMemoryToggle":
+                    _vm.UpdateSettings(new { projectMemoryEnabled = on, memoryEnabled = true });
+                    break;
+                case "GlobalInstructionsToggle":
+                    _vm.UpdateSettings(new { globalInstructionsEnabled = on });
+                    break;
+                case "ProjectInstructionsToggle":
+                    _vm.UpdateSettings(new { projectInstructionsEnabled = on });
+                    break;
+            }
+        }
+        catch (MyAgent.Core.HarnessError ex)
+        {
+            _vm.Toast($"设置保存失败：{ex.Message}", true);
+        }
+        RefreshMemoryInfo();
+    }
+
+    private void MemoryRefresh_Click(object sender, RoutedEventArgs e) => RefreshMemoryInfo();
+
+    private static string MemoryDirectoryOf(string tag, string globalDirectory) =>
+        tag == "global" ? globalDirectory : tag;
+
+    private void MemoryOpenDirectory_Click(object sender, RoutedEventArgs e)
+    {
+        var tag = (sender as Button)?.Tag as string ?? "global";
+        var directory = MemoryDirectoryOf(tag, _vm.Memory.GlobalDirectory);
+        try
+        {
+            Directory.CreateDirectory(directory);
+            Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            _vm.Toast($"打开目录失败：{ex.Message}", true);
+        }
+        RefreshMemoryInfo();
+    }
+
+    private void MemoryClearDirectory_Click(object sender, RoutedEventArgs e)
+    {
+        var tag = (sender as Button)?.Tag as string ?? "global";
+        var directory = MemoryDirectoryOf(tag, _vm.Memory.GlobalDirectory);
+        var label = tag == "global" ? "全局记忆" : $"项目「{Path.GetFileName(directory)}」的记忆";
+        if (!ConfirmWindow.Ask(this, "清空记忆",
+                $"清空{label}？该目录下的 MEMORY.md 索引与所有主题文件都会被删除，不可恢复。", "清空", danger: true))
+            return;
+        try
+        {
+            var removed = _vm.Memory.ClearDirectory(directory);
+            _vm.Toast($"已清空{label}（{removed} 个文件）", false);
+        }
+        catch (Exception ex)
+        {
+            _vm.Toast($"清空失败：{ex.Message}", true);
+        }
+        RefreshMemoryInfo();
+    }
+
 }

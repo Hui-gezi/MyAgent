@@ -197,33 +197,61 @@ public sealed class UpdateGoalTool(GoalService goals) : ITool
 /// Hooks the Agent's after-turn stage so an active, armed goal admits the next continuation round.
 /// Mirrors dsh-goal-round-driver's renderGoalRoundPrompt / automatic Round admission.
 /// </summary>
-public sealed class GoalRoundDriver(GoalService goals)
+public sealed class GoalRoundDriver(
+    GoalService goals,
+    Func<Session, CancellationToken, Task>? waitForQuiescence = null)
 {
     public const string Source = "goal-round";
 
-    public Task<AfterTurnAction?> OnAfterTurnAsync(Session session, string stopReason, CancellationToken ct)
+    public async Task<AfterTurnAction?> OnAfterTurnAsync(
+        Session session, string stopReason, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-
-        // A continuation round just finished: clear the marker after it produced its turn.
-        if (goals.IsContinuationRound(session))
+        if (stopReason is "cancelled" or "error" or "interrupted")
         {
             goals.EndContinuationRound(session);
-            return Task.FromResult<AfterTurnAction?>(null);
+            goals.Disarm(session);
+            return null;
         }
 
-        var round = goals.AdmitRound(session);
-        if (round is null) return Task.FromResult<AfterTurnAction?>(null);
+        try
+        {
+            // A continuation round just finished: release its marker, then reserve the next
+            // round at quiescence instead of stopping after exactly one automatic turn.
+            if (goals.IsContinuationRound(session))
+                goals.EndContinuationRound(session);
+            if (waitForQuiescence is not null)
+                await waitForQuiescence(session, ct);
 
-        var goal = goals.Get(session)!;
-        var prompt = "<goal_round>\n"
-            + $"Objective: {JsonSerializer.Serialize(goal.Objective)}\n"
-            + $"Round: {round}/{goal.MaxGoalRounds}\n\n"
-            + "Continue working toward the objective in this same session. Treat the workspace, tool results, "
-            + "and durable session state as authoritative. Make concrete progress and verify the result. "
-            + "Before claiming completion, gather evidence that the whole objective is achieved, read the current "
-            + "goal, and mark it complete. If work remains, leave the goal active for the next round.\n"
-            + "</goal_round>";
-        return Task.FromResult<AfterTurnAction?>(new AfterTurnAction(prompt, Source));
+            var goal = goals.Get(session);
+            if (goal is null || goal.Phase != GoalPhase.Active ||
+                goal.Activation != GoalActivation.Armed)
+                return null;
+            if (goal.RoundsStarted >= goal.MaxGoalRounds)
+            {
+                goals.Block(session, goal.Id, goal.Revision,
+                    $"Goal reached its configured limit of {goal.MaxGoalRounds} rounds.",
+                    isContinuationRound: false);
+                return null;
+            }
+
+            var round = goals.AdmitRound(session);
+            if (round is null) return null;
+            goal = goals.Get(session)!;
+            var prompt = "<goal_round>\n"
+                + $"Objective: {JsonSerializer.Serialize(goal.Objective)}\n"
+                + $"Round: {round}/{goal.MaxGoalRounds}\n\n"
+                + "Continue working toward the objective in this same session. Treat the workspace, tool results, "
+                + "and durable session state as authoritative. Make concrete progress and verify the result. "
+                + "Before claiming completion, gather evidence that the whole objective is achieved, read the current "
+                + "goal, and mark it complete. If work remains, leave the goal active for the next round.\n"
+                + "</goal_round>";
+            return new AfterTurnAction(prompt, Source);
+        }
+        catch
+        {
+            goals.Disarm(session);
+            throw;
+        }
     }
 }

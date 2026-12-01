@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
@@ -35,7 +35,7 @@ public sealed class AnthropicProvider(AnthropicOptions options, HttpClient? http
         if (string.IsNullOrWhiteSpace(options.ApiKey))
             throw new LlmException(LlmErrorCodes.Auth, "API key is not configured. Set it in Settings or via MYAGENT_API_KEY.");
 
-        var payload = SerializeRequest(request);
+        var payload = await SerializeRequest(request, cancellationToken);
         var url = options.BaseUrl.TrimEnd('/') + "/v1/messages";
 
         var response = await SendWithRetryAsync(url, payload, cancellationToken);
@@ -148,8 +148,9 @@ public sealed class AnthropicProvider(AnthropicOptions options, HttpClient? http
         _ => "stop",
     };
 
-    private string SerializeRequest(LlmRequest request)
+    private async Task<string> SerializeRequest(LlmRequest request, CancellationToken cancellationToken)
     {
+        var imageData = await ImageRequestHelper.ResolveAsync(request, cancellationToken);
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer))
         {
@@ -185,6 +186,17 @@ public sealed class AnthropicProvider(AnthropicOptions options, HttpClient? http
                             writer.WriteStartObject();
                             writer.WriteString("type", "text");
                             writer.WriteString("text", t.Text);
+                            writer.WriteEndObject();
+                            break;
+                        case ImageBlock image:
+                            writer.WriteStartObject();
+                            writer.WriteString("type", "image");
+                            writer.WritePropertyName("source");
+                            writer.WriteStartObject();
+                            writer.WriteString("type", "base64");
+                            writer.WriteString("media_type", image.Image.MediaType);
+                            writer.WriteString("data", Convert.ToBase64String(imageData[image.Image.Id]));
+                            writer.WriteEndObject();
                             writer.WriteEndObject();
                             break;
                         case ThinkingBlock th:

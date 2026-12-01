@@ -1,4 +1,4 @@
-﻿namespace MyAgent.Desktop;
+namespace MyAgent.Desktop;
 
 /// <summary>
 /// Token display math, ported 1:1 from the harness ui-chat token-format.ts /

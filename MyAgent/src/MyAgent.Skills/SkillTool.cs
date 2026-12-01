@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
 
@@ -56,6 +56,14 @@ public sealed class SkillTool(
         }
         if (isDisabled(skill.Name))
             return Task.FromResult(ToolResult.Error($"Skill '{skill.Name}' is disabled by the user.", "skill_disabled"));
+
+        if (skill.DisableModelInvocation &&
+            !activation.ConsumeManualInvocation(context.Session.Id, skill.Name))
+        {
+            return Task.FromResult(ToolResult.Error(
+                $"Skill '{skill.Name}' can only be invoked manually with /{skill.Name}.",
+                "skill_manual_only"));
+        }
 
         activation.Activate(context.Session.Id, skill);
 

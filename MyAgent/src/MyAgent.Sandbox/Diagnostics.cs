@@ -1,4 +1,4 @@
-﻿namespace MyAgent.Sandbox;
+namespace MyAgent.Sandbox;
 
 /// <summary>
 /// Evidence identifying a sandbox runner failing BEFORE it executes the wrapped command

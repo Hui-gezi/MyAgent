@@ -30,6 +30,34 @@ internal static class FsSchema
         args.TryGetProperty(name, out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False
             ? value.GetBoolean()
             : fallback;
+
+    /// <summary>
+    /// Encoding for READ → MODIFY → WRITE cycles. `read` sniffs UTF-8/UTF-16/BOM/GB18030;
+    /// `edit` must use the same encoding or a GBK file with Chinese text becomes mojibake
+    /// the moment it is saved. BOM-bearing encodings keep their BOM on write.
+    /// </summary>
+    internal static Encoding DetectFileEncoding(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            var head = new byte[4];
+            var read = stream.Read(head, 0, head.Length);
+            if (read >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF)
+                return new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
+            if (read >= 4 && head[0] == 0xFF && head[1] == 0xFE && head[2] == 0x00 && head[3] == 0x00)
+                return new UTF32Encoding(bigEndian: false, byteOrderMark: true);
+            if (read >= 4 && head[0] == 0x00 && head[1] == 0x00 && head[2] == 0xFE && head[3] == 0xFF)
+                return new UTF32Encoding(bigEndian: true, byteOrderMark: true);
+            if (read >= 2 && head[0] == 0xFF && head[1] == 0xFE)
+                return Encoding.Unicode;
+            if (read >= 2 && head[0] == 0xFE && head[1] == 0xFF)
+                return Encoding.BigEndianUnicode;
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return ReadTool.DetectEncoding(path);
+    }
 }
 
 public sealed class ReadTool : ITool
@@ -106,7 +134,7 @@ public sealed class ReadTool : ITool
     /// file is treated as legacy Chinese GBK/GB18030 — a plain UTF-8 reader turns those into
     /// mojibake, which is the common case for older local sources on Windows.
     /// </summary>
-    private static Encoding DetectEncoding(string path)
+    internal static Encoding DetectEncoding(string path)
     {
         try
         {
@@ -286,7 +314,8 @@ public sealed class EditTool : ITool
             if (!File.Exists(path))
                 return ToolResult.Error($"File not found: {path}", "file_not_found");
 
-            var content = await File.ReadAllTextAsync(path, Encoding.UTF8, cancellationToken);
+            var encoding = FsSchema.DetectFileEncoding(path);
+            var content = await File.ReadAllTextAsync(path, encoding, cancellationToken);
             var occurrences = CountOccurrences(content, oldString);
             if (occurrences == 0)
                 return ToolResult.Error("old_string was not found in the file. Read the file and copy the exact text.", "no_match");
@@ -297,7 +326,7 @@ public sealed class EditTool : ITool
                 ? content.Replace(oldString, newString, StringComparison.Ordinal)
                 : ReplaceFirst(content, oldString, newString);
             cancellationToken.ThrowIfCancellationRequested();
-            AtomicFile.WriteAllText(path, updated, Encoding.UTF8);
+            AtomicFile.WriteAllText(path, updated, encoding);
             return new ToolResult($"Edited {path}: replaced {(replaceAll ? occurrences : 1)} occurrence(s).");
         }
         catch (HarnessError ex) when (ex.Code == SandboxErrorCodes.FsDenied && _sandbox is not null && policy is not null)

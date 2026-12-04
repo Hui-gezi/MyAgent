@@ -7,8 +7,7 @@ public sealed class SystemPromptAssembler : ISystemPromptAssembler
 {
     public const string Identity = "You are an AI agent powered by MyAgent.";
 
-    private static readonly string[] DefaultInstructionFiles =
-        ["AGENTS.md", "CLAUDE.md", "AGENTS.local.md"];
+    private static readonly string[] DefaultInstructionFiles = WorkspaceInstructionFiles.Names;
 
     /// <summary>
     /// Resolves the static instruction files for a session, in load order (broadest first).

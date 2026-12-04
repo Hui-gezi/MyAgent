@@ -1003,6 +1003,8 @@ public sealed class MainViewModel : ViewModelBase
         _settings = settings;
         _workspaces = workspaces;
         _dispatcher = Application.Current.Dispatcher;
+        if (!string.IsNullOrWhiteSpace(settings.LoadWarning))
+            _dispatcher.BeginInvoke(() => Toast(settings.LoadWarning!, true));
         _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
         _refreshTimer.Tick += (_, _) => { _refreshTimer.Stop(); RefreshSessions(); };
 
@@ -1178,15 +1180,29 @@ public sealed class MainViewModel : ViewModelBase
             _manager.Get(id) is { } live &&
             !live.Agent.IsRunning &&
             !string.Equals(live.Session.Cwd, workspace.Path, StringComparison.OrdinalIgnoreCase) &&
-            _store.IsBlank(id) &&
-            _manager.MoveSession(id, workspace.Path))
+            _store.IsBlank(id))
         {
-            if (CurrentChat is not null) CurrentChat.Cwd = workspace.Path;
-            RefreshSessions();
-            foreach (var row in Sessions.SelectMany(g => g.Children))
-                row.IsActive = row.Id == CurrentId;
-            LoadFileTree("");
-            return;
+            bool moved;
+            try
+            {
+                moved = _manager.MoveSession(id, workspace.Path);
+            }
+            catch (HarnessError ex)
+            {
+                // A failed move must not silently create another empty session: the original
+                // is still intact at its old workspace and the user needs to know why.
+                Toast($"移动会话失败：{ex.Message}", true);
+                return;
+            }
+            if (moved)
+            {
+                if (CurrentChat is not null) CurrentChat.Cwd = workspace.Path;
+                RefreshSessions();
+                foreach (var row in Sessions.SelectMany(g => g.Children))
+                    row.IsActive = row.Id == CurrentId;
+                LoadFileTree("");
+                return;
+            }
         }
         NewSession(workspace.Path);
     }

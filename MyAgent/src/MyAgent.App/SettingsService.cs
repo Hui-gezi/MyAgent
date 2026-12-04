@@ -258,6 +258,7 @@ public sealed class SettingsService
 {
     private readonly string _path;
     private readonly object _gate = new();
+    private bool _loadBlocked;
 
     /// <summary>数据目录可写校验：建目录 + 试写临时文件 + 删除。
     /// 切换目录时当场调用，不可写立即报错，而不是等下次启动才发现。</summary>
@@ -280,6 +281,11 @@ public sealed class SettingsService
     }
 
     public HarnessSettings Current { get; private set; }
+
+    /// <summary>Non-null when settings.json could not be parsed; the original is quarantined
+    /// (or, if that failed, protected from being overwritten by Update).</summary>
+    public string? LoadWarning { get; private set; }
+
     public event Action? Changed;
 
     public SettingsService(string home)
@@ -304,8 +310,9 @@ public sealed class SettingsService
                     "permissionPreset", out _);
             }
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
+            QuarantineCorrupt(ex);
             settings = new HarnessSettings();
         }
 
@@ -331,6 +338,28 @@ public sealed class SettingsService
         if (!settings.EnabledProviders.Contains(settings.Provider, StringComparer.OrdinalIgnoreCase))
             settings.RestoreProvider(settings.EnabledProviders[0]);
         return settings;
+    }
+
+    /// <summary>
+    /// Never silently replace an unreadable settings file with defaults: move it aside so the
+    /// user's API keys/MCP config survive, and surface the fact. If even the move fails, block
+    /// writes rather than letting a later Update overwrite the only remaining copy.
+    /// </summary>
+    private void QuarantineCorrupt(Exception parseError)
+    {
+        var directory = Path.GetDirectoryName(_path);
+        var destination = Path.Combine(directory ?? ".",
+            $"settings.corrupt-{DateTimeOffset.UtcNow.Ticks}-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.Move(_path, destination);
+            LoadWarning = $"settings.json 无法解析（{parseError.Message}），原文件已隔离到 {destination}；本次使用默认配置。";
+        }
+        catch (Exception moveError) when (moveError is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            _loadBlocked = true;
+            LoadWarning = $"settings.json 无法解析且无法隔离原文件（{moveError.Message}）；为防止覆盖原文件，设置保存已暂停。";
+        }
     }
 
     private static Dictionary<string, ProviderProfile> NormalizeProfiles(
@@ -413,6 +442,9 @@ public sealed class SettingsService
     {
         lock (_gate)
         {
+            if (_loadBlocked)
+                throw new HarnessError("settings_storage_unavailable",
+                    LoadWarning ?? "settings.json 无法安全读取，设置保存已暂停。");
             var merged = JsonSerializer.SerializeToElement(Current);
             var updated = JsonSerializer.Deserialize<HarnessSettings>(merged.GetRawText())!;
             try

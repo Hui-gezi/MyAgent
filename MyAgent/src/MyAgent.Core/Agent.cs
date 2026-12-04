@@ -127,7 +127,15 @@ public sealed class Agent(
 
     public void Cancel()
     {
-        lock (_driverLock) _turnCts?.Cancel();
+        lock (_driverLock)
+        {
+            _turnCts?.Cancel();
+            // Stopping means stop: queued followups and steered steps must not be admitted
+            // to the next turn after the current one is cancelled. New work sent AFTER the
+            // cancel is still free to start a fresh driver (see Followup/Steer).
+            _pendingTurns = 0;
+            Inbox.Clear();
+        }
     }
 
     /// <summary>Cancel active and queued work, then wait until the driver has fully settled.</summary>
@@ -430,6 +438,9 @@ public sealed class Agent(
     /// </summary>
     public Func<Session, IEnumerable<string>>? RuntimeContextSections { get; set; }
 
+    /// <summary>Exact paths the host injects as static instructions, for the status line.</summary>
+    public Func<Session, IReadOnlyList<(string Name, string Path)>>? InstructionStatusPaths { get; set; }
+
     private string BuildRuntimeContext()
     {
         var sb = new System.Text.StringBuilder();
@@ -451,18 +462,25 @@ public sealed class Agent(
 
     private string WorkspaceInstructionsStatus()
     {
-        foreach (var name in new[] { "AGENTS.md", "CLAUDE.md" })
+        // Ask the host for the very same paths the system-prompt loader uses, so global
+        // instructions and AGENTS.local.md are reported too (and disabled scopes are not).
+        var paths = InstructionStatusPaths?.Invoke(session)
+            ?? WorkspaceInstructionFiles.Names.Select(name => (name, Path.Combine(session.Cwd, name))).ToArray();
+        var loaded = new List<string>();
+        foreach (var (name, path) in paths)
         {
             try
             {
-                var path = Path.Combine(session.Cwd, name);
                 if (!File.Exists(path)) continue;
                 var length = new FileInfo(path).Length;
-                return length == 0 ? $"{name} present but empty (skipped)" : $"{name} loaded ({length} bytes)";
+                loaded.Add(length == 0
+                    ? $"{name} present but empty (skipped)"
+                    : $"{name} loaded ({length} bytes)");
             }
             catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
-        return "none";
+        return loaded.Count == 0 ? "none" : string.Join(", ", loaded);
     }
 
     private void SetRunning(bool running)

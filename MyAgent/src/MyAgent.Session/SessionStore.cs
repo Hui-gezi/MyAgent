@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using MyAgent.Core;
@@ -16,8 +17,16 @@ public sealed class SessionStore
 {
     public const int SessionFormatVersion = 4;
     public const string SessionFileName = "session.v4.jsonl";
+    public const string MoveMarkerFileName = "move-pending.json";
+
+    private sealed record MoveMarker(string Id, string FromCwd, string ToCwd);
 
     private static readonly UTF8Encoding Utf8NoBom = new(false);
+
+    private readonly ConcurrentDictionary<string, byte> _persistenceBroken = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Raised once per failure episode; the host turns it into a durable-in-UI card.</summary>
+    public event Action<string, string>? PersistenceFailed;
 
     /// <summary>Setup-only events that every fresh session carries. A session with nothing else
     /// is "blank": it has no user/assistant/tool content and can safely change workspace.</summary>
@@ -89,6 +98,9 @@ public sealed class SessionStore
         if (dir is null) return null;
         var path = Path.Combine(dir, SessionFileName);
         var lines = ReadLines(path);
+        if (lines.Count == 0) return null;
+        RecoverPendingMove(dir, path, lines);
+        lines = ReadLines(path); // recovery may have rewritten the header
         if (lines.Count == 0) return null;
 
         using var headerDoc = JsonDocument.Parse(LineContent(lines[0].Bytes));
@@ -165,27 +177,114 @@ public sealed class SessionStore
         if (string.Equals(oldDir, newDir, StringComparison.OrdinalIgnoreCase)) return false;
         if (!Directory.Exists(oldDir) || Directory.Exists(newDir)) return false;
 
-        Directory.CreateDirectory(Path.GetDirectoryName(newDir)!);
-        Directory.Move(oldDir, newDir);
-
-        var path = Path.Combine(newDir, SessionFileName);
-        var lines = File.ReadAllLines(path, Utf8NoBom);
-        if (lines.Length > 0)
+        var oldPath = Path.Combine(oldDir, SessionFileName);
+        var lines = File.ReadAllLines(oldPath, Utf8NoBom);
+        if (lines.Length == 0) return false;
+        string id, oldHeader, newHeader;
+        DateTimeOffset createdAt;
+        using (var doc = JsonDocument.Parse(lines[0]))
         {
-            using var doc = JsonDocument.Parse(lines[0]);
             var header = doc.RootElement;
-            lines[0] = JsonSerializer.Serialize(new
-            {
-                type = "session",
-                version = SessionFormatVersion,
-                id = header.GetProperty("id").GetString(),
-                createdAt = header.GetProperty("createdAt").GetDateTimeOffset(),
-                cwd = newCwd,
-            }, Core.Session.JsonOptions);
-            AtomicFile.WriteAllText(path, string.Join("\n", lines) + "\n", Utf8NoBom);
+            id = header.GetProperty("id").GetString()!;
+            createdAt = header.GetProperty("createdAt").GetDateTimeOffset();
         }
+        oldHeader = lines[0];
+        newHeader = SerializeHeader(id, createdAt, newCwd);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(newDir)!);
+        var markerPath = Path.Combine(oldDir, MoveMarkerFileName);
+        // A crash between the header swap and Directory.Move is recovered by OpenSession
+        // using this marker; without it the header would point at a workspace with no dir.
+        AtomicFile.WriteAllText(markerPath,
+            JsonSerializer.Serialize(new MoveMarker(id, session.Cwd, newCwd), Core.Session.JsonOptions),
+            Utf8NoBom);
+
+        try
+        {
+            lines[0] = newHeader;
+            AtomicFile.WriteAllText(oldPath, string.Join("\n", lines) + "\n", Utf8NoBom);
+            Directory.Move(oldDir, newDir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Nothing was moved: restore the old header so the session still matches its dir.
+            if (Directory.Exists(oldDir))
+            {
+                try
+                {
+                    var rollback = File.ReadAllLines(oldPath, Utf8NoBom);
+                    if (rollback.Length > 0)
+                    {
+                        rollback[0] = oldHeader;
+                        AtomicFile.WriteAllText(oldPath, string.Join("\n", rollback) + "\n", Utf8NoBom);
+                    }
+                    File.Delete(markerPath);
+                }
+                catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+                {
+                    // Best effort: the marker itself is also recovered on the next open.
+                }
+            }
+            throw new HarnessError("session_move_failed",
+                $"无法把会话移动到工作区 \"{newCwd}\"：{ex.Message}", ex);
+        }
+
+        try { File.Delete(Path.Combine(newDir, MoveMarkerFileName)); }
+        catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
         session.Cwd = newCwd;
         return true;
+    }
+
+    private static string SerializeHeader(string id, DateTimeOffset createdAt, string cwd) =>
+        JsonSerializer.Serialize(new
+        {
+            type = "session",
+            version = SessionFormatVersion,
+            id,
+            createdAt,
+            cwd,
+        }, Core.Session.JsonOptions);
+
+    /// <summary>
+    /// Finish or undo a move interrupted by a crash. The marker is written BEFORE the header
+    /// swap: header == toCwd (and the target dir exists) means the move completed; anything
+    /// else means the header must be restored to fromCwd.
+    /// </summary>
+    private void RecoverPendingMove(string dir, string path, List<JsonLine> lines)
+    {
+        var markerPath = Path.Combine(dir, MoveMarkerFileName);
+        if (!File.Exists(markerPath)) return;
+        try
+        {
+            var marker = JsonSerializer.Deserialize<MoveMarker>(
+                File.ReadAllText(markerPath), Core.Session.JsonOptions);
+            using var doc = JsonDocument.Parse(LineContent(lines[0].Bytes));
+            var header = doc.RootElement;
+            var id = header.GetProperty("id").GetString()!;
+            var createdAt = header.GetProperty("createdAt").GetDateTimeOffset();
+            var headerCwd = header.GetProperty("cwd").GetString() ?? "";
+            var targetDir = SessionDirectory(marker!.ToCwd, marker.Id);
+
+            if (string.Equals(headerCwd, marker.ToCwd, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(dir, targetDir, StringComparison.OrdinalIgnoreCase))
+            {
+                File.Delete(markerPath); // move completed; marker cleanup was interrupted
+                return;
+            }
+
+            var current = File.ReadAllLines(path, Utf8NoBom);
+            if (current.Length > 0)
+            {
+                current[0] = SerializeHeader(id, createdAt, marker.FromCwd);
+                AtomicFile.WriteAllText(path, string.Join("\n", current) + "\n", Utf8NoBom);
+            }
+            File.Delete(markerPath);
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or IOException or UnauthorizedAccessException)
+        {
+            // Leave the marker in place for the next open; never turn a recovery issue into
+            // a startup failure.
+        }
     }
 
     public IReadOnlyList<SessionSummary> ListSessions(bool includeArchived = false)
@@ -350,12 +449,31 @@ public sealed class SessionStore
             // the NEW workspace directory instead of a captured stale path.
             var path = Path.Combine(SessionDirectory(session.Cwd, session.Id), SessionFileName);
             var line = JsonSerializer.Serialize(evt, Core.Session.JsonOptions) + "\n";
-            lock (gate) File.AppendAllText(path, line, Utf8NoBom);
+            try
+            {
+                lock (gate) File.AppendAllText(path, line, Utf8NoBom);
+                _persistenceBroken.TryRemove(session.Id, out _);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                          or NotSupportedException or ArgumentException)
+            {
+                // A disk/lock failure must NOT propagate through Session.Append into the
+                // agent loop: the event is already in memory and the turn would be lost with
+                // no turn/end and no error card. Report once, then keep trying on later events.
+                if (_persistenceBroken.TryAdd(session.Id, 0))
+                    PersistenceFailed?.Invoke(session.Id, ex.Message);
+            }
         };
     }
 
-    private string SessionDirectory(string cwd, string id) =>
-        Path.Combine(Root, WorkspacePath.Slug(cwd), EscapeSegment(id));
+    private string SessionDirectory(string cwd, string id)
+    {
+        // Sessions written by older builds live under the legacy (collision-prone) slug.
+        // Keep reading them there; only genuinely new sessions use the hashed slug.
+        var legacy = Path.Combine(Root, WorkspacePath.LegacySlug(cwd), EscapeSegment(id));
+        if (Directory.Exists(legacy)) return legacy;
+        return Path.Combine(Root, WorkspacePath.Slug(cwd), EscapeSegment(id));
+    }
 
     private string? FindSessionDirectory(string id)
     {

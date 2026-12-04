@@ -256,6 +256,8 @@ public sealed class JobRegistry : IAsyncDisposable
         return job.Ring.ReadFrom(from);
     }
 
+    private static readonly TimeSpan ShutdownGrace = TimeSpan.FromSeconds(5);
+
     public async ValueTask DisposeAsync()
     {
         JobEntry[] entries;
@@ -267,7 +269,21 @@ public sealed class JobRegistry : IAsyncDisposable
         foreach (var entry in entries)
             if (entry.Status is JobStatus.Running or JobStatus.Stopping)
                 Kill(entry.Id, "application shutdown");
-        await Task.WhenAll(entries.Select(entry => entry.Done.Task));
+        // A producer that ignores its cancellation token must not hang application exit.
+        await Task.WhenAll(entries.Select(WaitForSettleAsync));
+    }
+
+    private async Task WaitForSettleAsync(JobEntry entry)
+    {
+        try
+        {
+            await entry.Done.Task.WaitAsync(ShutdownGrace);
+        }
+        catch (TimeoutException)
+        {
+            Settle(entry, new JobOutcome("killed", "application shutdown timeout"));
+            await entry.Done.Task; // Settle completes it synchronously
+        }
     }
 
     public string Kill(string id, string reason = "user", string? owner = null)

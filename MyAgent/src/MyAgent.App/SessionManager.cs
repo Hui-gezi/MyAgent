@@ -138,10 +138,10 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable, IAsyncDisp
     {
         Store = store;
         Settings = settings;
+        Store.PersistenceFailed += OnPersistenceFailed;
         Attachments = new ImageAttachmentStore(store.DataHome);
         Memory = new MemoryStore(store.Home, store.DataHome);
         _provider = new RoutingProvider(settings);
-        settings.Changed += OnSettingsChanged;
 
         // Skills: resolve the directory (env > settings > anchor), migrate a pending
         // directory change BEFORE the catalog scans, then load the catalog.
@@ -212,7 +212,7 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable, IAsyncDisp
         // (fail-safe read-only when unset); the process backend is the Windows ACL runner
         // where usable — elsewhere composition stays unconfined (danger-full-access tools).
         SandboxPolicy = new SandboxPolicyService(
-            SandboxModes.TryParse(settings.Current.SandboxMode, out var mode) ? mode : SandboxMode.WorkspaceWrite,
+            SandboxModes.TryParse(settings.Current.SandboxMode, out var mode) ? mode : SandboxMode.ReadOnly,
             additionalWritableRoots: settings.Current.SandboxWritableRoots);
         Approvals = new ApprovalService();
         Approvals.SetAnswerer(ApprovalInbox);
@@ -226,6 +226,12 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable, IAsyncDisp
         if (OperatingSystem.IsWindows())
             _sandboxProvider = new WindowsAclSandboxProvider();
         _toolSandbox = new ToolSandbox(SandboxPolicy, _sandboxProvider, Approvals);
+
+        // Subscribe ONLY after every collaborator above is assigned. SkillHomeMigration.Run()
+        // calls settings.Update() during construction, which raises Changed; subscribing at
+        // the top of this ctor made OnSettingsChanged dereference Permissions while it was
+        // still null (NullReferenceException on the next start after changing skillHome).
+        settings.Changed += OnSettingsChanged;
     }
 
     public LiveSession Create(string? cwd)
@@ -391,6 +397,10 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable, IAsyncDisp
         agent.ContextOverflowRecoveryAsync = async (s, ct) =>
             live.Compactor is not null && await live.Compactor.ForceCompactAsync(s, ct);
         agent.AfterTurnAsync = (s, stop, ct) => GoalDriver.OnAfterTurnAsync(s, stop, ct);
+        // Status line must describe exactly what the prompt assembler loads, including
+        // the global file and AGENTS.local.md, and respecting the enable switches.
+        agent.InstructionStatusPaths = s => _promptAssembler.InstructionPaths?.Invoke(s)
+            ?? WorkspaceInstructionFiles.Names.Select(name => (name, Path.Combine(s.Cwd, name))).ToArray();
         // Per-request runtime context (cache-safe): policy narration plus the memory INDEX.
         // Memory bodies are never injected here — the model reads a topic file on demand.
         // Keeping this out of the stable system-prompt prefix is deliberate: memory changes
@@ -536,11 +546,19 @@ public sealed class SessionManager : ISessionDispatcher, IDisposable, IAsyncDisp
         }
     }
 
+    private void OnPersistenceFailed(string sessionId, string message)
+    {
+        if (_live.TryGetValue(sessionId, out var live))
+            live.Session.Append(SessionEventTypes.AgentError,
+                new { message = $"会话日志写入失败（本次内容仅在当前界面可见）：{message}" });
+    }
+
     public void Dispose() => Task.Run(DisposeAsync).GetAwaiter().GetResult();
 
     public async ValueTask DisposeAsync()
     {
         Settings.Changed -= OnSettingsChanged;
+        Store.PersistenceFailed -= OnPersistenceFailed;
         Mcp.Changed -= OnMcpChanged;
         await ScheduleRunner.DisposeAsync();
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -31,7 +32,12 @@ public sealed class MemoryStore(string home, string dataHome)
     public const int MaxEntryBytes = 8 * 1024;
 
     public static readonly string[] Types = ["user", "feedback", "project", "reference"];
-    private static readonly string[] ProjectInstructionNames = ["AGENTS.md", "CLAUDE.md", "AGENTS.local.md"];
+    private static readonly string[] ProjectInstructionNames = WorkspaceInstructionFiles.Names;
+
+    // Write and ClearDirectory rebuild the index from a directory snapshot. Without a
+    // per-directory gate, parallel memory_write calls can each rebuild before the other's
+    // topic file is visible, permanently dropping one entry from MEMORY.md.
+    private readonly ConcurrentDictionary<string, object> _writeGates = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly Regex SecretPattern = new(
         @"(?i)(api[_-]?key|secret|password|passwd|access[_-]?token)\s*[:=]\s*\S{6,}|\bsk-[A-Za-z0-9]{16,}",
@@ -44,8 +50,15 @@ public sealed class MemoryStore(string home, string dataHome)
     public string GlobalDirectory => Path.Combine(home, "memory");
 
     /// <summary>Project memory root — one directory per workspace, never written into the repo.</summary>
-    public string ProjectDirectory(string cwd) =>
-        Path.Combine(dataHome, "memory", WorkspacePath.Slug(cwd));
+    public string ProjectDirectory(string cwd)
+    {
+        var hashed = Path.Combine(dataHome, "memory", WorkspacePath.Slug(cwd));
+        if (Directory.Exists(hashed)) return hashed;
+        // Older builds stored project memory under the un-hashed, collision-prone slug.
+        // Keep using that directory when it exists so existing memories stay visible.
+        var legacy = Path.Combine(dataHome, "memory", WorkspacePath.LegacySlug(cwd));
+        return Directory.Exists(legacy) ? legacy : hashed;
+    }
 
     public IReadOnlyList<(string Name, string Path)> ProjectInstructionPaths(string cwd) =>
         [.. ProjectInstructionNames.Select(name => (name, Path.Combine(cwd, name)))];
@@ -167,28 +180,31 @@ public sealed class MemoryStore(string home, string dataHome)
 
         var directory = scope == "global" ? GlobalDirectory : ProjectDirectory(cwd);
         Directory.CreateDirectory(directory);
-        var fileName = $"{type}-{Token(title)}.md";
-        var entryPath = Path.Combine(directory, fileName);
-        var indexPath = IndexPath(directory);
-        var stamp = DateTimeOffset.Now;
-        var body = $"---\ntype: {type}\nscope: {scope}\ntitle: {title.Replace('\n', ' ')}\nmodified: {stamp:O}\n---\n\n{content}\n";
-
-        // Snapshot for rollback: if the rebuilt index is over the cap, nothing changes on disk.
-        var oldEntry = File.Exists(entryPath) ? File.ReadAllText(entryPath) : null;
-        var oldIndex = File.Exists(indexPath) ? File.ReadAllText(indexPath) : null;
-        AtomicFile.WriteAllText(entryPath, body);
-        var index = BuildIndex(directory);
-        if (IsOverLimit(index))
+        lock (_writeGates.GetOrAdd(directory, _ => new object()))
         {
-            if (oldEntry is not null) AtomicFile.WriteAllText(entryPath, oldEntry);
-            else File.Delete(entryPath);
-            if (oldIndex is not null) AtomicFile.WriteAllText(indexPath, oldIndex);
-            else if (File.Exists(indexPath)) File.Delete(indexPath);
-            throw new HarnessError("memory_index_full",
-                $"记忆索引已达上限（{MaxIndexLines} 行 / {MaxIndexBytes / 1024}KB），本次写入已回滚。请在设置页整理或清空后重试。");
+            var fileName = $"{type}-{Token(title)}.md";
+            var entryPath = Path.Combine(directory, fileName);
+            var indexPath = IndexPath(directory);
+            var stamp = DateTimeOffset.Now;
+            var body = $"---\ntype: {type}\nscope: {scope}\ntitle: {title.Replace('\n', ' ')}\nmodified: {stamp:O}\n---\n\n{content}\n";
+
+            // Snapshot for rollback: if the rebuilt index is over the cap, nothing changes on disk.
+            var oldEntry = File.Exists(entryPath) ? File.ReadAllText(entryPath) : null;
+            var oldIndex = File.Exists(indexPath) ? File.ReadAllText(indexPath) : null;
+            AtomicFile.WriteAllText(entryPath, body);
+            var index = BuildIndex(directory);
+            if (IsOverLimit(index))
+            {
+                if (oldEntry is not null) AtomicFile.WriteAllText(entryPath, oldEntry);
+                else File.Delete(entryPath);
+                if (oldIndex is not null) AtomicFile.WriteAllText(indexPath, oldIndex);
+                else if (File.Exists(indexPath)) File.Delete(indexPath);
+                throw new HarnessError("memory_index_full",
+                    $"记忆索引已达上限（{MaxIndexLines} 行 / {MaxIndexBytes / 1024}KB），本次写入已回滚。请在设置页整理或清空后重试。");
+            }
+            AtomicFile.WriteAllText(indexPath, index);
+            return $"已写入{scope}记忆「{title}」→ {entryPath}";
         }
-        AtomicFile.WriteAllText(indexPath, index);
-        return $"已写入{scope}记忆「{title}」→ {entryPath}";
     }
 
     private static string BuildIndex(string directory)
@@ -302,9 +318,13 @@ public sealed class MemoryStore(string home, string dataHome)
     public int ClearDirectory(string directory)
     {
         if (!Directory.Exists(directory)) return 0;
-        var files = Directory.EnumerateFiles(directory, "*.md", SearchOption.TopDirectoryOnly).ToList();
-        foreach (var file in files) File.Delete(file);
-        return files.Count;
+        lock (_writeGates.GetOrAdd(directory, _ => new object()))
+        {
+            if (!Directory.Exists(directory)) return 0;
+            var files = Directory.EnumerateFiles(directory, "*.md", SearchOption.TopDirectoryOnly).ToList();
+            foreach (var file in files) File.Delete(file);
+            return files.Count;
+        }
     }
 
     private static string Token(string title) =>
